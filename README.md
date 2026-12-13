@@ -1,0 +1,28 @@
+# JEE Test Analyzer
+
+Chrome extension for viewing JEE test results and AI-assisted analysis.
+
+## How each person uses it
+
+Each user logs into Physics Wallah in Chrome. The extension checks PW page resource URLs for the batch and category IDs used by the current page, then asks the user to confirm the detected batch before syncing. If PW does not expose those IDs on the current page, the user can enter them manually. The app remembers the chosen IDs locally in that browser. PW session tokens are used only for the sync request and are not saved in the app database.
+
+## Shared AI service
+
+The app calls the configured Supabase Edge Functions for AI analysis and chat. AI provider keys stay in the Supabase project’s server-side Edge Function secrets; do not put them in this repository or in the extension. If you host the backend, users of your configured deployment share your provider quota. Configure only provider keys you want the app to use (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`). Never commit service-role keys.
+
+## Set up your own deployment
+
+1. Copy `.env.example` to `.env.local` and enter your Supabase project URL and public anon key.
+2. Create a Supabase project, apply all SQL migrations, and deploy the Edge Functions in `supabase/functions/`.
+3. Set Edge Function secrets for `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and the AI provider keys you choose.
+4. Confirm the user-isolation migration is applied before allowing multiple accounts.
+5. Install Node.js and run:
+
+```sh
+npm ci
+npm run build:extension
+```
+
+6. In Chrome, open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select the `extension` folder.
+
+The published source has no compiled extension bundle or personal backend settings. `.env.local` and other local environment files are ignored by Git. The Supabase anon key is intended to be public client configuration; the service-role key and AI provider keys must remain server-side.

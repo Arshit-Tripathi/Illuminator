@@ -1,0 +1,10 @@
+project_id = ""
+
+[functions.pw-sync]
+verify_jwt = false
+
+[functions.gemini-analyze]
+verify_jwt = false
+
+[functions.gemini-chat]
+verify_jwt = false
