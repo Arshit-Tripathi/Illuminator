@@ -1,5 +1,5 @@
 /*
-# JEE Test Analyzer — Complete Database Schema
+# Illuminator — Complete Database Schema
 
 ## Purpose
 Persistent storage for a personal JEE test-performance analysis system connected to Physics Wallah (PW).
