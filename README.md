@@ -2,6 +2,17 @@
 
 Chrome extension for viewing JEE test results and AI-assisted analysis.
 
+It brings your Physics Wallah JEE test results into one place so you can see how you are doing over time and what to work on.
+
+## Features
+
+- **Dashboard:** graph your score, rank, percentile, correct, wrong, skipped or time taken, in total or for Physics, Chemistry or Maths
+- **Test history:** open any test for its overall and subject-wise results
+- **Filters:** JEE Mains, JEE Advanced or all tests
+- **AI analysis and chat:** get an analysis of a test and ask follow-up questions
+
+Built with React, TypeScript, Vite, Tailwind CSS and Supabase.
+
 ## How each person uses it
 
 Each user logs into Physics Wallah in Chrome. The extension checks PW page resource URLs for the batch and category IDs used by the current page, then asks the user to confirm the detected batch before syncing. If PW does not expose those IDs on the current page, the user can enter them manually. The app remembers the chosen IDs locally in that browser. PW session tokens are used only for the sync request and are not saved in the app database.
