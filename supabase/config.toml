@@ -1,4 +1,4 @@
-project_id = ""
+project_id = "illuminator"
 
 [functions.pw-sync]
 verify_jwt = false
@@ -8,3 +8,7 @@ verify_jwt = false
 
 [functions.gemini-chat]
 verify_jwt = false
+
+# No email confirmation: sign-up logs straight in. The built-in mailer is heavily rate limited.
+[auth.email]
+enable_confirmations = false

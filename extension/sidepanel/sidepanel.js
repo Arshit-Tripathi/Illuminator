@@ -1,4 +1,4 @@
-// JEE Test Analyzer — Side Panel Bridge
+// Illuminator — Side Panel Bridge
 // The side panel loads the built web app directly.
 // Auth token is injected via a pre-script before the app loads.
 
@@ -15,7 +15,7 @@
             <path d="M9 12l2 2 4-4M21 12c0 4.97-4.03 9-9 9s-9-4.03-9-9 4.03-9 9-9 9 4.03 9 9z"/>
           </svg>
         </div>
-        <h2 style="font-size:1.25rem;font-weight:700;margin-bottom:0.75rem;">JEE Test Analyzer</h2>
+        <h2 style="font-size:1.25rem;font-weight:700;margin-bottom:0.75rem;">Illuminator</h2>
         <p style="font-size:0.875rem;color:#94a3b8;margin-bottom:1.5rem;max-width:280px;">
           Log into <a href="https://www.pw.live" target="_blank" style="color:#60a5fa;text-decoration:none;">pw.live</a> in your browser, then click the button below to connect.
         </p>

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase, ensureSession, anonymousSignInError } from '@/lib/supabase';
 import { Button, Spinner } from '@/components/exports';
-import { Brain, LogIn, UserPlus, LogOut } from 'lucide-react';
+import { Brain, LogIn, LogOut } from 'lucide-react';
 
 interface AuthState {
   userId: string | null;
@@ -70,24 +70,28 @@ interface AuthScreenProps {
 
 export function AuthScreen({ onAuthSuccess: _onAuthSuccess }: AuthScreenProps) {
   const { signIn, signUp } = useAuth();
-  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // One form for everyone: try to log in, and create the account if the email is new.
   const handleSubmit = async () => {
-    if (!email.trim() || !password.trim()) return;
+    if (busy || !email.trim() || !password) return;
     setBusy(true);
     setError(null);
     try {
-      if (mode === 'signin') {
+      try {
         await signIn(email.trim(), password);
-      } else {
+      } catch (err) {
+        if (!(err instanceof Error) || !/invalid login credentials/i.test(err.message)) throw err;
+        // Supabase gives the same error for a wrong password and an unknown email,
+        // so signing up tells the two apart.
         await signUp(email.trim(), password);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      const message = err instanceof Error ? err.message : 'Authentication failed';
+      setError(/already registered/i.test(message) ? 'Wrong password for this email.' : message);
     } finally {
       setBusy(false);
     }
@@ -100,9 +104,9 @@ export function AuthScreen({ onAuthSuccess: _onAuthSuccess }: AuthScreenProps) {
           <div className="w-14 h-14 rounded-2xl bg-blue-600/15 border border-blue-500/25 flex items-center justify-center mb-4">
             <Brain size={28} className="text-blue-400" />
           </div>
-          <h1 className="text-xl font-bold text-slate-100">JEE Test Analyzer</h1>
+          <h1 className="text-xl font-bold text-slate-100">Illuminator</h1>
           <p className="text-sm text-slate-500 mt-1">
-            {anonymousSignInError ? `Automatic sign-in failed (${anonymousSignInError}). Enable anonymous sign-ins in Supabase.` : mode === 'signin' ? 'Sign in to access your tests' : 'Create an account to get started'}
+            {anonymousSignInError ? `Automatic sign-in failed (${anonymousSignInError}). Enable anonymous sign-ins in Supabase.` : 'Log in, or create your account, with your email'}
           </p>
         </div>
 
@@ -128,7 +132,7 @@ export function AuthScreen({ onAuthSuccess: _onAuthSuccess }: AuthScreenProps) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder="At least 6 characters"
               className="w-full rounded-lg border border-slate-700/60 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-600 focus:border-blue-500 focus:outline-none"
               onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
             />
@@ -141,18 +145,10 @@ export function AuthScreen({ onAuthSuccess: _onAuthSuccess }: AuthScreenProps) {
           )}
 
           <Button onClick={handleSubmit} disabled={busy || !email.trim() || !password.trim()} className="w-full justify-center">
-            {busy ? <Spinner size={16} /> : mode === 'signin' ? <LogIn size={16} /> : <UserPlus size={16} />}
-            {mode === 'signin' ? 'Sign In' : 'Sign Up'}
+            {busy ? <Spinner size={16} /> : <LogIn size={16} />}
+            Get started
           </Button>
 
-          <div className="text-center">
-            <button
-              onClick={() => { setMode(mode === 'signin' ? 'signup' : 'signin'); setError(null); }}
-              className="text-xs text-slate-500 hover:text-slate-300 transition-colors"
-            >
-              {mode === 'signin' ? "Don't have an account? Sign up" : 'Already have an account? Sign in'}
-            </button>
-          </div>
         </div>
       </div>
     </div>

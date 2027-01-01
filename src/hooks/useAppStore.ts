@@ -1,7 +1,8 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import type { Test, SyncState, View } from '@/types';
 import {
-  fetchAllTests, fetchSyncState, triggerSync, triggerAnalysis,
+  fetchAllTests, fetchSyncState, callSync, triggerAnalysis,
+  type SyncSource, type SyncSources, type DiscoverResult, type DetailsResult,
 } from '@/lib/api';
 import { ensureSession } from '@/lib/supabase';
 import { isExtensionContext, getPwSessionFlags, getPwAuthToken, getDetectedPwBatch, setSkipPwLogin } from '@/lib/extension-auth';
@@ -9,8 +10,6 @@ import {
   getCachedTests, cacheTests, getCachedSyncState, cacheSyncState,
   getMeta, setMeta,
 } from '@/lib/offline-cache';
-
-const CURRENT_ANALYSIS_VERSION = 3;
 
 export interface AppState {
   tests: Test[];
@@ -36,6 +35,8 @@ export function useAppStore(userId: string | null = null) {
   const [selectedTestPwId, setSelectedTestPwId] = useState<string | null>(null);
   const [pwLoggedIn, setPwLoggedIn] = useState<boolean | null>(null);
   const [analysisProgress, setAnalysisProgress] = useState<{ testName: string; current: number; total: number } | null>(null);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
+  const [syncReport, setSyncReport] = useState<string[]>([]);
   const initialLoadDone = useRef<string | null>(null);
   const analysisInFlight = useRef(new Map<string, Promise<void>>());
 
@@ -125,95 +126,122 @@ export function useAppStore(userId: string | null = null) {
   const runAnalysisOnce = useCallback((testId: string, force: boolean) => {
     const active = analysisInFlight.current.get(testId);
     if (active) return active;
-    const job = (async () => {
+    const job: Promise<void> = (async () => {
       try {
         await triggerAnalysis(testId, force);
       } finally {
-        if (analysisInFlight.current.get(testId) === job) {
-          analysisInFlight.current.delete(testId);
-        }
+        analysisInFlight.current.delete(testId);
       }
     })();
     analysisInFlight.current.set(testId, job);
     return job;
   }, []);
 
+  const refreshData = useCallback(async () => {
+    const remoteTests = await fetchAllTests();
+    const remoteSync = await fetchSyncState();
+    setTests(remoteTests);
+    setSyncState(remoteSync);
+    await cacheTests(remoteTests);
+    if (remoteSync) await cacheSyncState(remoteSync);
+    return remoteTests;
+  }, []);
+
+  // Ask PW for every batch and test series on this account.
+  const listBatches = useCallback(async (): Promise<SyncSources> => {
+    const pwAuthToken = await getPwAuthToken();
+    if (!pwAuthToken) {
+      throw new Error('No PW session detected. Please log into PW in your browser and use the Chrome extension.');
+    }
+    const detected = isExtensionContext() ? await getDetectedPwBatch() : undefined;
+    const batchIds = [detected?.batchId, localStorage.getItem('pwBatchId')].filter(Boolean) as string[];
+    return callSync<SyncSources>({ action: 'sources', pwAuthToken, batchIds });
+  }, []);
+
   // Sync obtains the PW token transiently from the extension — never stored in React state
-  const syncWithPw = useCallback(async () => {
+  const syncWithPw = useCallback(async (only?: SyncSource[]) => {
     setIsSyncing(true);
     setSyncError(null);
+    setSyncReport([]);
     try {
       // Get PW token from extension storage (transient — not kept in React state)
-      const pwToken = await getPwAuthToken();
+      const pwAuthToken = await getPwAuthToken();
 
-      if (!pwToken) {
+      if (!pwAuthToken) {
         setSyncError('No PW session detected. Please log into PW in your browser and use the Chrome extension.');
         return;
       }
 
-      const detected = isExtensionContext() ? await getDetectedPwBatch() : undefined;
-      const savedBatch = localStorage.getItem('pwBatchId') || '';
-      const savedCategory = localStorage.getItem('pwCategoryId') || '';
-      const savedSection = localStorage.getItem('pwCategorySectionId') || '';
-      const suggestedBatch = detected?.batchId || savedBatch;
-      const batchId = window.prompt(detected ? 'PW detected this batch. Use it, or enter another batch ID:' : 'Enter your Physics Wallah batch ID', suggestedBatch)?.trim();
-      if (!batchId) return;
-      const categoryId = window.prompt('Enter the PW test category ID for your batch', detected?.categoryId || savedCategory)?.trim();
-      if (!categoryId) return;
-      const categorySectionId = window.prompt('Enter the PW category section ID for your batch', detected?.categorySectionId || savedSection)?.trim();
-      if (!categorySectionId) return;
-      localStorage.setItem('pwBatchId', batchId);
-      localStorage.setItem('pwCategoryId', categoryId);
-      localStorage.setItem('pwCategorySectionId', categorySectionId);
-      await triggerSync(pwToken, batchId, categoryId, categorySectionId);
-      const remoteTests = await fetchAllTests();
-      const remoteSync = await fetchSyncState();
-      setTests(remoteTests);
-      setSyncState(remoteSync);
-      await cacheTests(remoteTests);
-      if (remoteSync) await cacheSyncState(remoteSync);
-
-      // Generate and persist detailed analysis in the background, one test at a
-      // time to avoid bursts against the configured AI providers.
-      const analysisQueue = remoteTests
-        .filter(test => test.is_attempted && (
-          !test.ai_analysis ||
-          test.ai_analysis.analysis_version < CURRENT_ANALYSIS_VERSION ||
-          test.ai_analysis.status === 'stale'
-        ))
-        .map(test => test.id);
-
-      if (analysisQueue.length > 0) {
-        void (async () => {
-          for (const [index, testId] of analysisQueue.entries()) {
-            if (index > 0) await new Promise(resolve => setTimeout(resolve, 5_000));
-            const queuedTest = remoteTests.find(test => test.id === testId);
-            setAnalysisProgress({ testName: queuedTest?.name || 'test', current: index + 1, total: analysisQueue.length });
-            try {
-              await runAnalysisOnce(testId, false);
-            } catch (err) {
-              console.error(`Background AI analysis failed for test ${testId}:`, err);
-            }
-            try {
-              const latestTests = await fetchAllTests();
-              setTests(latestTests);
-              await cacheTests(latestTests);
-            } catch (err) {
-              console.error('Could not refresh tests after background AI analysis:', err);
-            }
+      let list: SyncSources;
+      if (only?.length) {
+        list = { sources: only, warnings: [] };
+      } else {
+        setSyncProgress('Finding your batches…');
+        list = await listBatches();
+        if (list.sources.length === 0) {
+          const manual = window.prompt('PW did not list any batches for this account. Enter a batch ID to sync:')?.trim();
+          if (!manual) {
+            setSyncReport(['No batches found.', ...list.warnings]);
+            return;
           }
-          setAnalysisProgress(null);
-        })();
+          localStorage.setItem('pwBatchId', manual);
+          list = await listBatches();
+        }
       }
 
-      // The sync response is already stored. AI analyses continue separately
-      // in the background and cannot delay dashboard data loading.
+      const warnings = [...list.warnings];
+      const attempted = new Set<string>();
+      const needsDetail = new Set<string>();
+      let added = 0;
+      for (const [index, source] of list.sources.entries()) {
+        setSyncProgress(`Reading tests: ${source.name} (${index + 1} of ${list.sources.length})`);
+        try {
+          const found = await callSync<DiscoverResult>({ action: 'discover', pwAuthToken, source });
+          added += found.added;
+          found.attempted.forEach(id => attempted.add(id));
+          found.needsDetail.forEach(id => needsDetail.add(id));
+          warnings.push(...found.warnings);
+          // Remember it, so choosing this batch again does not reload it.
+          const synced = new Set<string>(JSON.parse(localStorage.getItem('illuminatorSynced') || '[]'));
+          localStorage.setItem('illuminatorSynced', JSON.stringify([...synced.add(source.id)]));
+        } catch (err) {
+          warnings.push(`${source.name}: ${err instanceof Error ? err.message : 'could not be read'}`);
+        }
+      }
+      await refreshData();
+
+      const queue = [...needsDetail];
+      let done = 0;
+      let failed = 0;
+      for (let from = 0; from < queue.length; from += 3) {
+        setSyncProgress(`Fetching your results: ${from} of ${queue.length}`);
+        const testIds = queue.slice(from, from + 3);
+        try {
+          const result = await callSync<DetailsResult>({ action: 'details', pwAuthToken, testIds });
+          done += result.done;
+          failed += result.failed;
+          warnings.push(...result.warnings);
+        } catch (err) {
+          failed += testIds.length;
+          warnings.push(err instanceof Error ? err.message : 'Could not fetch some results');
+        }
+      }
+
+      setSyncProgress('Finishing…');
+      await callSync({ action: 'finalize', stats: { added, updated: done, failed, warnings: [...new Set(warnings)].slice(0, 30) } });
+      await refreshData();
+
+      setSyncReport([
+        `Checked ${only?.length === 1 ? only[0].name : `${list.sources.length} batch(es)`}: ${attempted.size} attempted test(s), ${done} result(s) downloaded${failed ? `, ${failed} failed (press Sync to retry)` : ''}.`,
+        ...new Set(warnings),
+      ]);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Sync failed');
     } finally {
+      setSyncProgress(null);
       setIsSyncing(false);
     }
-  }, [runAnalysisOnce]);
+  }, [refreshData, listBatches]);
 
   const continueWithStoredData = useCallback(() => {
     setPwLoggedIn(null);
@@ -228,11 +256,11 @@ export function useAppStore(userId: string | null = null) {
     }
   }, []);
 
-  const regenerateAnalysis = useCallback(async (testId: string) => {
+  const regenerateAnalysis = useCallback(async (testId: string, force = true) => {
     const targetTest = tests.find(test => test.id === testId);
     setAnalysisProgress({ testName: targetTest?.name || 'test', current: 1, total: 1 });
     try {
-      await runAnalysisOnce(testId, true);
+      await runAnalysisOnce(testId, force);
       const updatedTests = await fetchAllTests();
       setTests(updatedTests);
       await cacheTests(updatedTests);
@@ -262,9 +290,12 @@ export function useAppStore(userId: string | null = null) {
     selectedTestPwId,
     pwLoggedIn,
     analysisProgress,
+    syncProgress,
+    syncReport,
     navigateTo,
     navigateToTest,
     syncWithPw,
+    listBatches,
     continueWithStoredData,
     regenerateAnalysis,
     setSelectedTestPwId,

@@ -1,4 +1,4 @@
-// JEE Test Analyzer — PW Sync Edge Function (multi-user, v2)
+// Illuminator — PW Sync Edge Function (multi-user, every batch)
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
 
 const corsHeaders = {
@@ -9,38 +9,11 @@ const corsHeaders = {
 
 const PW_API_HOST = 'https://api.penpencil.co';
 
-// Test lists to sync: exactly two categories, AITS and Other. The PW test list is
-// filtered by category + section, so each needs its own request. Results are merged
-// and de-duplicated by test id further down.
-interface PwSource { name: string; categoryId: string; categorySectionId: string; required: boolean }
-function getSources(categoryId: string, categorySectionId: string): PwSource[] {
-  return [
-    { name: 'AITS', categoryId, categorySectionId, required: true },
-    { name: 'Other', categoryId, categorySectionId: 'Other_Tests', required: false },
-  ];
-}
-
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const supabase = createClient(supabaseUrl, supabaseServiceKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
-
-// Extract user ID from the JWT in the Authorization header
-function getUserIdFromRequest(req: Request): string | null {
-  const authHeader = req.headers.get('Authorization');
-  if (!authHeader) return null;
-  const token = authHeader.replace('Bearer ', '');
-  if (!token || token === supabaseServiceKey) return null;
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(atob(parts[1]));
-    return payload.sub || null;
-  } catch {
-    return null;
-  }
-}
 
 interface PwTestItem {
   testId?: string;
@@ -235,7 +208,7 @@ function getTotalQuestions(item: PwTestItem): number {
 }
 
 function getMappingId(item: PwTestItem): string | null {
-  const value = item.mappingId || item.testMappingId || item.testStudentMappingId || deepFind(item, ['mappingId', 'testMappingId', 'testStudentMappingId']);
+  const value = item.mappingId || item.testMappingId || item.testStudentMappingId || asRecord(item.testStudentMapping)._id || deepFind(item, ['mappingId', 'testMappingId', 'testStudentMappingId']);
   const mid = getString(asRecord(value)._id || asRecord(value).id || value);
   return mid || null;
 }
@@ -275,8 +248,8 @@ function isAttempted(item: PwTestItem): boolean {
   const resultTag = getString(deepFind(item, ['tag1'])).toLowerCase();
   if (['finished', 'submitted', 'evaluated', 'resultdeclared'].includes(activityStatus)) return true;
   if (resultTag === 'resultdeclared') return true;
-  if (item.isAttempted !== undefined) return item.isAttempted === true || item.isAttempted === 1 || item.isAttempted === 'true';
-  if (item.attempted !== undefined) return item.attempted === true || item.attempted === 1 || item.attempted === 'true';
+  if (item.isAttempted !== undefined) return [true, 1, 'true'].includes(item.isAttempted as unknown as boolean | number | string);
+  if (item.attempted !== undefined) return [true, 1, 'true'].includes(item.attempted as unknown as boolean | number | string);
   return false;
 }
 
@@ -481,463 +454,539 @@ function parseQuestions(resultData: PwResultData, testId: string): Array<Record<
   return results;
 }
 
+// =====================
+// PW API access
+// =====================
+
+const PW_ORG_ID = '5eb393ee95fab7468a79d189';
+
+class PwError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
+
+async function pwGet(token: string, path: string, params: Record<string, string> = {}): Promise<unknown> {
+  const url = new URL(`${PW_API_HOST}/${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+
+  // Some PW services accept only the web organization id as Client-id.
+  let clientId = 'WEB';
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Client-id': clientId,
+        'client-type': 'WEB',
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (response.ok) return await response.json();
+
+    const detail = (await response.text()).replace(/\s+/g, ' ').slice(0, 200);
+    if (attempt < 2 && (response.status === 429 || response.status >= 500)) {
+      await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+      continue;
+    }
+    if (clientId === 'WEB' && [400, 403, 404].includes(response.status)) {
+      clientId = PW_ORG_ID;
+      continue;
+    }
+    throw new PwError(`PW returned ${response.status} for /${path}: ${detail}`, response.status);
+  }
+}
+
+// The list inside a PW response, whichever wrapper the endpoint uses.
+function listFrom(response: unknown): Record<string, unknown>[] {
+  const data = asRecord(response).data ?? response;
+  if (Array.isArray(data)) return data as Record<string, unknown>[];
+  const record = asRecord(data);
+  for (const key of ['data', 'tests', 'testList', 'batches', 'testCategories', 'categories', 'results']) {
+    if (Array.isArray(record[key])) return record[key] as Record<string, unknown>[];
+  }
+  return [];
+}
+
+// Request successive pages until one adds nothing new.
+async function pwPages(
+  token: string,
+  path: string,
+  params: Record<string, string>,
+  getId: (item: Record<string, unknown>) => string,
+  maxPages = 60,
+): Promise<Record<string, unknown>[]> {
+  const found = new Map<string, Record<string, unknown>>();
+  for (let page = 1; page <= maxPages; page++) {
+    let items: Record<string, unknown>[];
+    try {
+      items = listFrom(await pwGet(token, path, { ...params, page: String(page) }));
+    } catch (error) {
+      if (page === 1) throw error;
+      break;
+    }
+    let added = 0;
+    for (const item of items) {
+      const id = getId(item);
+      if (id && !found.has(id)) {
+        found.set(id, item);
+        added++;
+      }
+    }
+    if (added === 0) break;
+  }
+  return [...found.values()];
+}
+
+async function inParallel<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await work(items[next++]);
+  }));
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String((error as { message?: string })?.message ?? error);
+}
+
+// =====================
+// Step 1: which batches and test series does this student have?
+// =====================
+
+interface Source { type: 'batch' | 'series'; id: string; name: string }
+
+function batchFrom(item: Record<string, unknown>): Source | null {
+  const nested = asRecord(item.batch ?? (typeof item.batchId === 'object' ? item.batchId : undefined));
+  const batch = Object.keys(nested).length > 0 ? nested : item;
+  const id = getString(batch._id || batch.batchId || (typeof item.batchId === 'string' ? item.batchId : ''));
+  if (!id) return null;
+  return { type: 'batch', id, name: getString(batch.name || batch.batchName || item.batchName) || id };
+}
+
+async function listSources(token: string, extraBatchIds: string[]) {
+  const sources = new Map<string, Source>();
+  const warnings: string[] = [];
+  let succeeded = 0;
+  let rejected = 0;
+  const add = (source: Source | null) => {
+    if (source && !sources.has(source.id)) sources.set(source.id, source);
+  };
+
+  // PW has several "my batches" endpoints (current, legacy, expired); merge them.
+  const endpoints: Array<[string, Record<string, string>]> = [
+    ['v3/batches/all-purchased-batches', {}],
+    ['batch-service/v1/batches/purchased-batches', { amount: 'paid', type: 'ALL' }],
+    ['batch-service/v1/batches/purchased-batches', { amount: 'free', type: 'ALL' }],
+    ['batch-service/v4/batches/my-batches', {}],
+    ['v3/batch-service/batches/expired', {}],
+  ];
+  await inParallel(endpoints, 3, async ([path, params]) => {
+    try {
+      const items = await pwPages(token, path, params, item => batchFrom(item)?.id ?? '', 20);
+      succeeded++;
+      items.forEach(item => add(batchFrom(item)));
+    } catch (error) {
+      if (error instanceof PwError && error.status === 401) rejected++;
+      warnings.push(messageOf(error));
+    }
+  });
+
+  // Standalone test series that are not part of a batch.
+  try {
+    const items = listFrom(await pwGet(token, 'v3/test-service/test-categories/my-test-categories'));
+    for (const item of items) {
+      const id = getString(item.categoryModeId || item.testModeId || item.categoryId || item._id);
+      if (id) add({ type: 'series', id, name: getString(item.name || item.title) || id });
+    }
+  } catch (error) {
+    warnings.push(messageOf(error));
+  }
+
+  for (const id of extraBatchIds) add({ type: 'batch', id, name: id });
+
+  if (succeeded === 0 && rejected > 0) {
+    throw new PwError('Your PW login has expired. Open pw.live, log in again, then press Sync.', 401);
+  }
+  return { sources: [...sources.values()], warnings };
+}
+
+// =====================
+// Step 2: every test of one batch or series
+// =====================
+
+async function listTests(token: string, source: Source) {
+  const scope: Record<string, string> = source.type === 'batch' ? { batchId: source.id } : { testModeId: source.id };
+  const warnings: string[] = [];
+  const queries: Record<string, string>[] = [];
+
+  for (const isSubjective of ['false', 'true']) {
+    const base = { ...scope, isSubjective, isPurchased: 'true' };
+    // Without a category this returns PW's default list; keep it as a safety net.
+    queries.push(base);
+    try {
+      const response = asRecord(await pwGet(token, 'v3/test-service/tests/filters', base));
+      const data = asRecord(response.data ?? response);
+      const categories = Array.isArray(data.categorySections) ? data.categorySections : [];
+      for (const rawCategory of categories) {
+        const category = asRecord(rawCategory);
+        const categoryId = getString(category.categoryId || category._id || category.id);
+        if (!categoryId) continue;
+        queries.push({ ...base, categoryId });
+        for (const rawSection of Array.isArray(category.sections) ? category.sections : []) {
+          const section = asRecord(rawSection);
+          const categorySectionId = getString(section.id || section._id || section.categorySectionId);
+          if (categorySectionId) queries.push({ ...base, categoryId, categorySectionId });
+        }
+      }
+    } catch (error) {
+      warnings.push(`${source.name}: ${messageOf(error)}`);
+    }
+  }
+
+  const tests = new Map<string, PwTestItem>();
+  let failedQueries = 0;
+  let lastFailure = '';
+  await inParallel(queries, 5, async query => {
+    try {
+      const items = await pwPages(
+        token,
+        'v3/test-service/tests',
+        { testType: 'All', testStatus: 'All', attemptStatus: 'All', ...query },
+        item => getPwTestId(item as PwTestItem),
+      );
+      for (const item of items as PwTestItem[]) {
+        const id = getPwTestId(item);
+        const existing = tests.get(id);
+        if (!existing || (!isAttempted(existing) && isAttempted(item))) tests.set(id, item);
+      }
+    } catch (error) {
+      failedQueries++;
+      lastFailure = messageOf(error);
+    }
+  });
+  if (failedQueries > 0) {
+    warnings.push(`${source.name}: ${failedQueries} of ${queries.length} test lists could not be read (${lastFailure})`);
+  }
+  return { tests, warnings };
+}
+
+// Read every row, past PostgREST's 1000-row page limit.
+async function selectAllTests(userId: string, columns: string): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from('tests').select(columns).eq('user_id', userId).order('id').range(from, from + 999);
+    if (error) throw error;
+    rows.push(...((data || []) as unknown as Record<string, unknown>[]));
+    if (!data || data.length < 1000) return rows;
+  }
+}
+
+async function discover(userId: string, token: string, source: Source) {
+  const { tests, warnings } = await listTests(token, source);
+  const ids = [...tests.keys()];
+
+  const existing = new Map<string, Record<string, unknown>>();
+  for (const part of chunks(ids, 100)) {
+    const { data, error } = await supabase
+      .from('tests').select('*').eq('user_id', userId).in('pw_test_id', part);
+    if (error) throw error;
+    (data || []).forEach(row => existing.set(row.pw_test_id, row));
+  }
+
+  // Tests whose real result has already been saved.
+  const haveResult = new Set<string>();
+  for (const part of chunks([...existing.values()].map(row => row.id as string), 100)) {
+    const { data, error } = await supabase
+      .from('test_performance').select('test_id').in('test_id', part).not('raw_data', 'is', null);
+    if (error) throw error;
+    (data || []).forEach(row => haveResult.add(row.test_id));
+  }
+
+  const updates: Record<string, unknown>[] = [];
+  const inserts: Record<string, unknown>[] = [];
+  const changed = new Set<string>();
+  for (const [pwTestId, item] of tests) {
+    const old = existing.get(pwTestId);
+    const oldRaw = asRecord(old?.raw_data);
+    const attempted = isAttempted(item) || old?.is_attempted === true;
+    const attempt = getAttemptInfo(item);
+    const mappingId = getMappingId(item) || (old?.mapping_id as string | null) || null;
+    // A test can belong to several batches; remember every one of them.
+    const batches: Record<string, string> = {
+      ...asRecord(oldRaw._batches) as Record<string, string>,
+      ...(oldRaw._batchId ? { [getString(oldRaw._batchId)]: getString(oldRaw._batchName) } : {}),
+      [source.id]: source.name,
+    };
+    const row = {
+      user_id: userId,
+      pw_test_id: pwTestId,
+      batch_id: (old?.batch_id as string) || source.id,
+      mapping_id: mappingId,
+      name: getTestName(item),
+      test_date: getTestDate(item),
+      max_marks: getMaxMarks(item) || (old?.max_marks as number) || 0,
+      total_questions: getTotalQuestions(item) || (old?.total_questions as number) || 0,
+      is_attempted: attempted,
+      latest_attempt_id: attempt.attemptId || null,
+      latest_attempt_timestamp: attempt.attemptTimestamp || null,
+      source_hash: (old?.source_hash as string) || computeSourceHash(item),
+      raw_data: { ...item, _batchId: oldRaw._batchId || source.id, _batchName: oldRaw._batchName || source.name, _batches: batches },
+      updated_at: new Date().toISOString(),
+    };
+    if (old) {
+      updates.push({ ...row, id: old.id, test_number: old.test_number });
+      const newCount = getNumber(item.attempts);
+      if (
+        (row.latest_attempt_id && row.latest_attempt_id !== old.latest_attempt_id) ||
+        (newCount > 0 && newCount !== getNumber(oldRaw.attempts))
+      ) changed.add(pwTestId);
+    } else {
+      inserts.push(row);
+    }
+  }
+
+  const saved: Array<{ id: string; pw_test_id: string; is_attempted: boolean; max_marks: number }> = [];
+  const columns = 'id, pw_test_id, is_attempted, max_marks';
+  for (const part of chunks(updates, 100)) {
+    const { data, error } = await supabase.from('tests').upsert(part, { onConflict: 'id' }).select(columns);
+    if (error) throw new Error(`Could not update tests: ${error.message}`);
+    saved.push(...(data || []));
+  }
+  for (const part of chunks(inserts, 100)) {
+    const { data, error } = await supabase.from('tests').insert(part).select(columns);
+    if (error) throw new Error(`Could not save new tests: ${error.message}`);
+    saved.push(...(data || []));
+  }
+
+  const blank = saved.filter(row => !row.is_attempted).map(row => ({
+    test_id: row.id, score: 0, max_marks: row.max_marks, percentage: 0, rank: 0, percentile: 0,
+    correct: 0, wrong: 0, skipped: 0, attempt_percentage: 0, accuracy_percentage: 0, total_time_seconds: 0,
+  }));
+  for (const part of chunks(blank, 100)) {
+    const { error } = await supabase.from('test_performance').upsert(part, { onConflict: 'test_id', ignoreDuplicates: true });
+    if (error) throw new Error(`Could not save test rows: ${error.message}`);
+  }
+
+  return {
+    found: saved.length,
+    added: inserts.length,
+    attempted: saved.filter(row => row.is_attempted).map(row => row.id),
+    needsDetail: saved
+      .filter(row => row.is_attempted && (!haveResult.has(row.id) || changed.has(row.pw_test_id)))
+      .map(row => row.id),
+    warnings,
+  };
+}
+
+// =====================
+// Step 3: result and questions for attempted tests
+// =====================
+
+async function syncDetail(token: string, test: Record<string, unknown>): Promise<boolean> {
+  const testDbId = test.id as string;
+  const pwTestId = test.pw_test_id as string;
+  const mappingId = test.mapping_id as string | null;
+
+  let resultJson: unknown;
+  try {
+    resultJson = await pwGet(token, `v3/test-service/tests/${pwTestId}/my-result`, {
+      testId: pwTestId,
+      ...(mappingId ? { testMappingId: mappingId } : {}),
+    });
+  } catch (error) {
+    // Fallback to the older result URL shape
+    try {
+      resultJson = await pwGet(token, `tests/${pwTestId}/my-result`);
+    } catch {
+      throw error;
+    }
+  }
+  const resultData = (asRecord(resultJson).data || resultJson) as PwResultData;
+
+  // The result includes class averages too; prefer the student's own block.
+  const yourPerformance = deepFind(resultData, ['yourPerformance']) as Record<string, unknown> | undefined;
+  const personalResult = (yourPerformance || resultData) as PwResultData;
+  const score = getResultNumber(personalResult, ['userScore', 'marks', 'score', 'obtainedMarks', 'totalMarksObtained']);
+  const rank = getResultNumber(resultData, ['rank', 'allIndiaRank', 'air']);
+  const percentile = getResultNumber(resultData, ['percentile']);
+  const correct = getResultNumber(personalResult, ['correctQuestions', 'totalCorrect', 'correct', 'correctCount']);
+  const wrong = getResultNumber(personalResult, ['inCorrectQuestions', 'incorrectQuestions', 'totalWrong', 'wrong', 'wrongCount']);
+  const skipped = getResultNumber(personalResult, ['unAttemptedQuestions', 'totalUnanswered', 'unanswered', 'skipped', 'totalSkipped']);
+  const totalAttempted = getResultNumber(personalResult, ['attemptedQuestions', 'totalAttempted']) || correct + wrong;
+  const totalQ = getResultNumber(personalResult, ['totalQuestions']) || correct + wrong + skipped;
+  const maxM = getResultNumber(resultData, ['totalMarks', 'maxMarks', 'maximumMarks']) || getNumber(test.max_marks);
+  const timeSeconds = parseDurationToSeconds(
+    personalResult.timeTaken ?? personalResult.totalTime ?? personalResult.duration ??
+    deepFind(personalResult, ['timeTaken', 'totalTime', 'duration', 'timeSpent']),
+  );
+  const round = (value: number) => Math.round(value * 100) / 100;
+  const performance = {
+    score: round(score),
+    max_marks: round(maxM),
+    percentage: round(maxM > 0 ? (score / maxM) * 100 : 0),
+    rank: Math.round(rank),
+    percentile: round(percentile),
+    correct: Math.round(correct),
+    wrong: Math.round(wrong),
+    skipped: Math.round(skipped),
+    attempt_percentage: round(totalQ > 0 ? (totalAttempted / totalQ) * 100 : 0),
+    accuracy_percentage: round(totalAttempted > 0 ? (correct / totalAttempted) * 100 : 0),
+    total_time_seconds: timeSeconds,
+  };
+  const subjectStats = parseSubjectStats(resultData);
+
+  let questions = parseQuestions(resultData, pwTestId);
+  if (questions.length === 0 && mappingId) {
+    try {
+      const preview = await pwGet(token, `v3/test-service/tests/mapping/${mappingId}/preview-test`);
+      questions = parseQuestions(preview as PwResultData, pwTestId);
+    } catch (error) {
+      console.warn(`Preview unavailable for ${pwTestId}: ${messageOf(error)}`);
+    }
+  }
+
+  // Question rows first: the performance row marks this test as done, so it is written last.
+  if (questions.length > 0) {
+    const { error: deleteError } = await supabase.from('questions').delete().eq('test_id', testDbId);
+    if (deleteError) throw new Error(`Could not clear old question rows: ${deleteError.message}`);
+    for (const part of chunks(questions.map(q => ({ ...q, test_id: testDbId })), 50)) {
+      const { error } = await supabase.from('questions').insert(part);
+      if (error) throw new Error(`Could not save question rows: ${error.message}`);
+    }
+  }
+
+  const { error: clearSubjectsError } = await supabase.from('subject_performance').delete().eq('test_id', testDbId);
+  if (clearSubjectsError) throw new Error(`Could not clear subjects: ${clearSubjectsError.message}`);
+  if (subjectStats.length > 0) {
+    const { error } = await supabase.from('subject_performance').insert(subjectStats.map(s => ({ ...s, test_id: testDbId })));
+    if (error) throw new Error(`Could not save subjects: ${error.message}`);
+  }
+
+  const { error: perfError } = await supabase.from('test_performance')
+    .upsert({ ...performance, raw_data: resultData, test_id: testDbId }, { onConflict: 'test_id' });
+  if (perfError) throw new Error(`Could not save the result: ${perfError.message}`);
+
+  const sourceHash = computeSourceHash({
+    performance,
+    subjects: subjectStats.map(({ raw_data: _raw, ...subject }) => subject),
+    questions: questions.map(({ raw_data: _raw, ...question }) => question),
+  });
+  if (sourceHash !== test.source_hash) {
+    await supabase.from('tests').update({ source_hash: sourceHash, updated_at: new Date().toISOString() }).eq('id', testDbId);
+    await supabase.from('ai_analysis').update({ status: 'stale' }).eq('test_id', testDbId).eq('status', 'completed');
+  }
+  return true;
+}
+
+async function details(userId: string, token: string, testIds: string[]) {
+  const { data: tests, error } = await supabase
+    .from('tests').select('id, pw_test_id, mapping_id, max_marks, source_hash, name')
+    .eq('user_id', userId).in('id', testIds.slice(0, 6));
+  if (error) throw error;
+
+  let done = 0;
+  const warnings: string[] = [];
+  await inParallel(tests || [], 3, async test => {
+    try {
+      await syncDetail(token, test);
+      done++;
+    } catch (err) {
+      console.error(`Failed to sync result for ${test.pw_test_id}:`, messageOf(err));
+      warnings.push(`${test.name}: ${messageOf(err)}`);
+    }
+  });
+  return { done, failed: warnings.length, warnings };
+}
+
+// =====================
+// Step 4: chronological numbering and sync status
+// =====================
+
+async function finalize(userId: string, stats: Record<string, unknown>) {
+  const rows = await selectAllTests(userId, 'id, test_date, test_number');
+  rows.sort((a, b) => getString(a.test_date).localeCompare(getString(b.test_date)) || getString(a.id).localeCompare(getString(b.id)));
+  const moved = rows.map((row, i) => ({ id: row.id as string, from: row.test_number, to: i + 1 })).filter(r => r.from !== r.to);
+  await inParallel(moved, 10, async row => {
+    await supabase.from('tests').update({ test_number: row.to }).eq('id', row.id);
+  });
+
+  const failed = getNumber(stats.failed);
+  const now = new Date().toISOString();
+  await supabase.from('sync_state').insert({
+    status: failed > 0 ? 'partial' : 'success',
+    last_successful_sync: now,
+    last_attempted_sync: now,
+    tests_discovered: rows.length,
+    tests_new: getNumber(stats.added),
+    tests_updated: getNumber(stats.updated),
+    tests_failed: failed,
+    error_message: Array.isArray(stats.warnings) && stats.warnings.length > 0
+      ? stats.warnings.join('\n').slice(0, 4000)
+      : null,
+    user_id: userId,
+  });
+  return { total: rows.length };
+}
+
+// =====================
+// Request handling
+// =====================
+
+// Verify the token's signature with Supabase Auth; never trust a decoded payload.
+async function getUserIdFromRequest(req: Request): Promise<string | null> {
+  const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+  if (!token) return null;
+  const { data, error } = await supabase.auth.getUser(token);
+  return error ? null : data.user?.id ?? null;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
 
   try {
-    const userId = getUserIdFromRequest(req);
-    if (!userId) {
-      return new Response(
-        JSON.stringify({ error: 'Authentication required' }),
-        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
-    }
+    const userId = await getUserIdFromRequest(req);
+    if (!userId) return json({ error: 'Authentication required' }, 401);
 
     const body = await req.json();
-    const pwAuthToken = body.pwAuthToken;
-    const batchId = typeof body.batchId === 'string' ? body.batchId.trim() : '';
-    const categoryId = typeof body.categoryId === 'string' ? body.categoryId.trim() : '';
-    const categorySectionId = typeof body.categorySectionId === 'string' ? body.categorySectionId.trim() : '';
+    const token = typeof body.pwAuthToken === 'string' ? body.pwAuthToken : '';
 
-    if (!pwAuthToken || !batchId || !categoryId || !categorySectionId) {
-      return new Response(
-        JSON.stringify({ error: 'PW session and your batch, category, and section IDs are required' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+    if (body.action === 'finalize') return json(await finalize(userId, asRecord(body.stats)));
+    if (!token) return json({ error: 'A PW session is required' }, 400);
+
+    if (body.action === 'sources') {
+      const extra = Array.isArray(body.batchIds) ? body.batchIds.filter((id: unknown) => typeof id === 'string' && id) : [];
+      // Also revisit batches seen in earlier syncs, even if PW no longer lists them.
+      const known = (await selectAllTests(userId, 'batch_id'))
+        .map(row => row.batch_id as string)
+        .filter(id => /^[a-f0-9]{24}$/i.test(id));
+      return json(await listSources(token, [...new Set<string>([...extra, ...known])]));
     }
-
-    // Update sync state to syncing
-    await supabase.from('sync_state').insert({
-      status: 'syncing',
-      last_attempted_sync: new Date().toISOString(),
-      user_id: userId,
-    });
-
-    // Step 1: Fetch all tests from the batch
-    const sources = getSources(categoryId, categorySectionId);
-    const allPwTests: PwTestItem[] = [];
-    const sourceCounts: Record<string, number | string> = {};
-
-    for (const src of sources) {
-      let url = `${PW_API_HOST}/v3/test-service/tests?testType=All&testStatus=All&attemptStatus=All&batchId=${encodeURIComponent(batchId)}&isSubjective=false`;
-      url += `&categoryId=${src.categoryId}&categorySectionId=${src.categorySectionId}`;
-      url += '&isPurchased=true';
-
-      let page = 1;
-      const maxPages = 20;
-      let count = 0;
-      try {
-        while (page <= maxPages) {
-          const response = await fetch(`${url}&page=${page}`, {
-            headers: {
-              'Authorization': `Bearer ${pwAuthToken}`,
-              'Client-id': 'WEB',
-              'Content-Type': 'application/json',
-            },
-          });
-
-          if (!response.ok) {
-            const errText = await response.text();
-            if (page === 1) throw new Error(`PW API returned ${response.status}: ${errText.slice(0, 200)}`);
-            break;
-          }
-
-          const pwResponse = await response.json();
-          const testData = pwResponse.data || pwResponse;
-          const tests = testData.tests || testData.testList || testData || [];
-
-          if (!Array.isArray(tests) || tests.length === 0) break;
-
-          allPwTests.push(...(tests as PwTestItem[]));
-          count += tests.length;
-
-          if (tests.length < 20) break;
-          page++;
-        }
-        sourceCounts[src.name] = count;
-      } catch (err) {
-        if (src.required) throw err;
-        sourceCounts[src.name] = `skipped: ${err instanceof Error ? err.message : 'error'}`;
-      }
+    if (body.action === 'discover') {
+      const source = asRecord(body.source) as unknown as Source;
+      if (!source.id) return json({ error: 'source is required' }, 400);
+      return json(await discover(userId, token, source));
     }
-
-    // Store raw response
-    await supabase.from('raw_responses').insert({
-      endpoint: '/v3/test-service/tests',
-      response_data: { tests: allPwTests },
-      user_id: userId,
-    });
-
-    // Step 2: Deduplicate by PW test_id, keep latest attempt
-    const testMap = new Map<string, PwTestItem>();
-    for (const item of allPwTests) {
-      const testId = getPwTestId(item);
-      if (!testId) continue;
-      const existing = testMap.get(testId);
-      if (!existing) {
-        testMap.set(testId, item);
-      } else {
-        // Keep the one with the latest attempt
-        const existingAttempt = getAttemptInfo(existing);
-        const newAttempt = getAttemptInfo(item);
-        if (newAttempt.attemptTimestamp && (!existingAttempt.attemptTimestamp || newAttempt.attemptTimestamp > existingAttempt.attemptTimestamp)) {
-          testMap.set(testId, item);
-        }
-      }
+    if (body.action === 'details') {
+      const testIds = Array.isArray(body.testIds) ? body.testIds : [];
+      return json(await details(userId, token, testIds));
     }
-
-    // Step 3: Sort chronologically by date
-    const sortedTests = Array.from(testMap.values()).sort((a, b) => {
-      const dateA = getTestDate(a) || '';
-      const dateB = getTestDate(b) || '';
-      return dateA.localeCompare(dateB);
-    });
-
-    // Step 4: Fetch existing tests from DB to compare (scoped to this user)
-    const { data: existingTests } = await supabase
-      .from('tests')
-      .select('id, pw_test_id, source_hash, is_attempted')
-      .eq('user_id', userId);
-
-    const existingMap = new Map<string, { id: string; source_hash: string; is_attempted: boolean }>();
-    (existingTests || []).forEach((t: { id: string; pw_test_id: string; source_hash: string; is_attempted: boolean }) => {
-      existingMap.set(t.pw_test_id, { id: t.id, source_hash: t.source_hash, is_attempted: t.is_attempted });
-    });
-
-    let newCount = 0;
-    let updatedCount = 0;
-    let failedCount = 0;
-    const testsToAnalyze: string[] = [];
-
-    // Step 5: Process each test
-    for (let i = 0; i < sortedTests.length; i++) {
-      const item = sortedTests[i];
-      const pwTestId = getPwTestId(item);
-      const testName = getTestName(item);
-      const testDate = getTestDate(item);
-      const maxMarks = getMaxMarks(item);
-      const totalQs = getTotalQuestions(item);
-      const mappingId = getMappingId(item);
-      const attempted = isAttempted(item);
-      const attemptInfo = getAttemptInfo(item);
-      let sourceHash = computeSourceHash(item);
-
-      const testNumber = i + 1;
-      const existing = existingMap.get(pwTestId);
-
-      try {
-        // Fetch result data if attempted
-        let resultData: PwResultData | null = null;
-        if (attempted) {
-          try {
-            const mapQuery = mappingId ? `&testMappingId=${mappingId}` : '';
-            const resultUrl = `${PW_API_HOST}/v3/test-service/tests/${pwTestId}/my-result?testId=${pwTestId}${mapQuery}`;
-            let resultResponse = await fetch(resultUrl, {
-              headers: {
-                'Authorization': `Bearer ${pwAuthToken}`,
-                'Client-id': 'WEB',
-                'Content-Type': 'application/json',
-              },
-            });
-            if (!resultResponse.ok) {
-              // Fallback to the older result URL shape
-              resultResponse = await fetch(`${PW_API_HOST}/tests/${pwTestId}/my-result`, {
-                headers: {
-                  'Authorization': `Bearer ${pwAuthToken}`,
-                  'Client-id': 'WEB',
-                  'Content-Type': 'application/json',
-                },
-              });
-            }
-            if (resultResponse.ok) {
-              const resultJson = await resultResponse.json();
-              resultData = (resultJson.data || resultJson) as PwResultData;
-              await supabase.from('raw_responses').insert({
-                endpoint: '/tests/my-result',
-                test_id: pwTestId,
-                response_data: resultJson,
-                user_id: userId,
-              });
-            }
-          } catch (err) {
-            console.error(`Failed to fetch result for test ${pwTestId}:`, err);
-          }
-        }
-
-        // Fetch preview/question data
-        let previewData: Record<string, unknown> | null = null;
-        let previewHttpStatus: number | null = null;
-        let previewFailure: string | null = null;
-        if (mappingId) {
-          try {
-            // The current PW API route is versioned under test-service. The
-            // legacy /tests/mapping route returns 404 MONGOOSE_UPGRADE_ERROR.
-            const previewUrl = `${PW_API_HOST}/v3/test-service/tests/mapping/${mappingId}/preview-test`;
-            const previewResponse = await fetch(previewUrl, {
-              headers: {
-                'Authorization': `Bearer ${pwAuthToken}`,
-                'Client-id': 'WEB',
-                'Content-Type': 'application/json',
-              },
-            });
-            previewHttpStatus = previewResponse.status;
-            if (previewResponse.ok) {
-              previewData = await previewResponse.json();
-              await supabase.from('raw_responses').insert({
-                endpoint: '/tests/mapping/preview-test',
-                test_id: pwTestId,
-                response_data: previewData,
-                user_id: userId,
-              });
-            } else {
-              previewFailure = (await previewResponse.text()).slice(0, 800);
-              console.warn(`PW preview request failed for ${pwTestId}: HTTP ${previewHttpStatus} ${previewFailure}`);
-            }
-          } catch (err) {
-            previewFailure = err instanceof Error ? err.message : String(err);
-            console.error(`Failed to fetch preview for test ${pwTestId}:`, previewFailure);
-          }
-        } else {
-          previewFailure = 'No mappingId found on the PW test item';
-        }
-
-        // Calculate performance metrics
-        let performance: Record<string, unknown> | null = null;
-        let subjectStats: Array<Record<string, unknown>> = [];
-        let questions: Array<Record<string, unknown>> = [];
-
-        if (resultData) {
-          // The test result includes aggregate/average scores alongside the
-          // student's own result. Prefer yourPerformance to avoid storing the
-          // class average as this student's score.
-          const yourPerformance = deepFind(resultData, ['yourPerformance']) as Record<string, unknown> | undefined;
-          const personalResult = yourPerformance || resultData;
-          const score = getResultNumber(personalResult, ['userScore', 'marks', 'score', 'obtainedMarks', 'totalMarksObtained']);
-          const rank = getResultNumber(resultData, ['rank', 'allIndiaRank', 'air']);
-          const percentile = getResultNumber(resultData, ['percentile']);
-          const correct = getResultNumber(personalResult, ['correctQuestions', 'totalCorrect', 'correct', 'correctCount']);
-          const wrong = getResultNumber(personalResult, ['inCorrectQuestions', 'incorrectQuestions', 'totalWrong', 'wrong', 'wrongCount']);
-          const skipped = getResultNumber(personalResult, ['unAttemptedQuestions', 'totalUnanswered', 'unanswered', 'skipped', 'totalSkipped']);
-          const totalAttempted = getResultNumber(personalResult, ['attemptedQuestions', 'totalAttempted']) || correct + wrong;
-          const totalQ = getResultNumber(personalResult, ['totalQuestions']) || correct + wrong + skipped;
-          const maxM = getResultNumber(resultData, ['totalMarks', 'maxMarks', 'maximumMarks']) || maxMarks;
-          const timeSeconds = parseDurationToSeconds(
-            personalResult.timeTaken ?? personalResult.totalTime ?? personalResult.duration ??
-            deepFind(personalResult, ['timeTaken', 'totalTime', 'duration', 'timeSpent']),
-          );
-          const percentage = maxM > 0 ? (score / maxM) * 100 : 0;
-          const attemptPct = totalQ > 0 ? (totalAttempted / totalQ) * 100 : 0;
-          const accuracyPct = totalAttempted > 0 ? (correct / totalAttempted) * 100 : 0;
-
-          performance = {
-            score: Math.round(score * 100) / 100,
-            max_marks: Math.round(maxM * 100) / 100,
-            percentage: Math.round(percentage * 100) / 100,
-            rank,
-            percentile: Math.round(percentile * 100) / 100,
-            correct,
-            wrong,
-            skipped,
-            attempt_percentage: Math.round(attemptPct * 100) / 100,
-            accuracy_percentage: Math.round(accuracyPct * 100) / 100,
-            total_time_seconds: timeSeconds,
-            raw_data: resultData,
-          };
-
-          subjectStats = parseSubjectStats(resultData);
-
-          // Parse questions from result data and preview data
-          questions = parseQuestions(resultData, pwTestId);
-          if (questions.length === 0 && previewData) {
-            questions = parseQuestions(previewData as PwResultData, pwTestId);
-          }
-        } else if (previewData) {
-          questions = parseQuestions(previewData as PwResultData, pwTestId);
-        }
-
-        // Include persisted result and question details in the analysis cache
-        // key so changed answer/topic/question data triggers a fresh analysis.
-        const performanceForHash = performance
-          ? Object.fromEntries(Object.entries(performance).filter(([key]) => key !== 'raw_data'))
-          : null;
-        const subjectsForHash = subjectStats.map(({ raw_data: _rawData, ...subject }) => subject);
-        const questionsForHash = questions.map(({ raw_data: _rawData, ...question }) => question);
-        sourceHash = computeSourceHash({ item, attemptInfo, performance: performanceForHash, subjects: subjectsForHash, questions: questionsForHash });
-
-        // Insert or update test
-        let testDbId: string;
-
-        if (existing) {
-          testDbId = existing.id;
-          const needsUpdate = existing.source_hash !== sourceHash || existing.is_attempted !== attempted;
-
-          await supabase.from('tests').update({
-            test_number: testNumber,
-            name: testName,
-            test_date: testDate,
-            max_marks: maxMarks,
-            total_questions: totalQs,
-            is_attempted: attempted,
-            mapping_id: mappingId,
-            latest_attempt_id: attemptInfo.attemptId,
-            latest_attempt_timestamp: attemptInfo.attemptTimestamp,
-            source_hash: sourceHash,
-            raw_data: item,
-            updated_at: new Date().toISOString(),
-          }).eq('id', testDbId);
-
-          if (needsUpdate) {
-            updatedCount++;
-            testsToAnalyze.push(testDbId);
-          }
-        } else {
-          const { data: newTest, error: insertError } = await supabase.from('tests').insert({
-            pw_test_id: pwTestId,
-            batch_id: batchId,
-            mapping_id: mappingId,
-            test_number: testNumber,
-            name: testName,
-            test_date: testDate,
-            max_marks: maxMarks,
-            total_questions: totalQs,
-            is_attempted: attempted,
-            latest_attempt_id: attemptInfo.attemptId,
-            latest_attempt_timestamp: attemptInfo.attemptTimestamp,
-            source_hash: sourceHash,
-            raw_data: item,
-            user_id: userId,
-          }).select('id').single();
-
-          if (insertError) throw insertError;
-          testDbId = newTest.id;
-          newCount++;
-          testsToAnalyze.push(testDbId);
-        }
-
-        // Update performance
-        if (performance) {
-          // Delete old and insert new (upsert)
-          await supabase.from('test_performance').delete().eq('test_id', testDbId);
-          await supabase.from('test_performance').insert({ ...performance, test_id: testDbId });
-        } else if (!attempted) {
-          // Unattempted — insert zero performance
-          await supabase.from('test_performance').delete().eq('test_id', testDbId);
-          await supabase.from('test_performance').insert({
-            test_id: testDbId,
-            score: 0, max_marks: maxMarks, percentage: 0, rank: 0, percentile: 0,
-            correct: 0, wrong: 0, skipped: 0, attempt_percentage: 0, accuracy_percentage: 0,
-            total_time_seconds: 0,
-          });
-        }
-
-        // Update subject performance
-        await supabase.from('subject_performance').delete().eq('test_id', testDbId);
-        if (subjectStats.length > 0) {
-          const subjInserts = subjectStats.map(s => ({ ...s, test_id: testDbId }));
-          await supabase.from('subject_performance').insert(subjInserts);
-        }
-
-        // Replace question rows only when PW returned parseable details. A
-        // transient preview/API shape failure must not erase previously saved
-        // question data.
-        let savedQuestionCount = 0;
-        if (questions.length > 0) {
-          const { error: deleteQuestionsError } = await supabase.from('questions').delete().eq('test_id', testDbId);
-          if (deleteQuestionsError) throw new Error(`Could not clear old question rows for ${pwTestId}: ${deleteQuestionsError.message}`);
-          const qInserts = questions.map(q => ({ ...q, test_id: testDbId }));
-          // Insert in batches of 50
-          for (let j = 0; j < qInserts.length; j += 50) {
-            const { error: insertQuestionsError } = await supabase.from('questions').insert(qInserts.slice(j, j + 50));
-            if (insertQuestionsError) throw new Error(`Could not save question rows for ${pwTestId}: ${insertQuestionsError.message}`);
-            savedQuestionCount += Math.min(50, qInserts.length - j);
-          }
-        }
-        console.info('PW question sync result', JSON.stringify({
-          pwTestId,
-          testDbId,
-          testNumber,
-          mappingId,
-          attempted,
-          resultFetched: !!resultData,
-          resultQuestionCandidates: resultData ? deepFindAll(resultData, 'questions').length : 0,
-          previewFetched: !!previewData,
-          previewHttpStatus,
-          previewFailure,
-          parsedQuestionCount: questions.length,
-          savedQuestionCount,
-        }));
-
-        // Invalidate AI analysis if source changed
-        if (existing && existing.source_hash !== sourceHash) {
-          await supabase.from('ai_analysis')
-            .update({ status: 'stale' })
-            .eq('test_id', testDbId);
-        }
-
-      } catch (err) {
-        console.error(`Failed to process test ${pwTestId}:`, err);
-        failedCount++;
-      }
-    }
-
-    // Renumber all tests to ensure chronological order (scoped to this user)
-    const { data: allDbTests } = await supabase
-      .from('tests')
-      .select('id, pw_test_id, test_date')
-      .eq('user_id', userId)
-      .order('test_date', { ascending: true, nullsFirst: true });
-
-    if (allDbTests) {
-      for (let i = 0; i < allDbTests.length; i++) {
-        const t = allDbTests[i];
-        const num = i + 1;
-        await supabase.from('tests').update({ test_number: num }).eq('id', t.id);
-      }
-    }
-
-    // Update sync state
-    const syncStatus = failedCount > 0 ? 'partial' : 'success';
-    await supabase.from('sync_state').insert({
-      status: syncStatus,
-      last_successful_sync: new Date().toISOString(),
-      last_attempted_sync: new Date().toISOString(),
-      tests_discovered: sortedTests.length,
-      tests_new: newCount,
-      tests_updated: updatedCount,
-      tests_failed: failedCount,
-      error_message: failedCount > 0 ? `${failedCount} tests failed to sync` : null,
-      user_id: userId,
-    });
-
-    return new Response(
-      JSON.stringify({
-        status: syncStatus,
-        message: `Synced ${sortedTests.length} tests (${newCount} new, ${updatedCount} updated, ${failedCount} failed)`,
-        details: {
-          total: sortedTests.length,
-          new: newCount,
-          updated: updatedCount,
-          failed: failedCount,
-          testsToAnalyze,
-          sources: sourceCounts,
-        },
-      }),
-      { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-    );
-
+    return json({ error: 'This app is out of date. Rebuild and reload the Illuminator extension.' }, 400);
   } catch (err) {
     console.error('Sync error:', err);
-    await supabase.from('sync_state').insert({
-      status: 'failed',
-      last_attempted_sync: new Date().toISOString(),
-      error_message: err instanceof Error ? err.message : 'Sync failed',
-      user_id: userId,
-    });
-    return new Response(
-      JSON.stringify({ error: err.message }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-    );
+    return json({ error: messageOf(err) }, err instanceof PwError ? err.status : 500);
   }
 });

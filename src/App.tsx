@@ -1,13 +1,16 @@
 import { useState } from 'react';
 import { useAppStore } from '@/hooks/useAppStore';
-import { Dashboard, TestsView, AiView, AuthScreen, Button, Spinner, Badge } from '@/components/exports';
+import { EmptyState, Dashboard, TestsView, AiView, AuthScreen, Button, Spinner, Badge } from '@/components/exports';
 import { useAuth } from '@/components/exports';
 import {
   LayoutDashboard, ClipboardList, Brain, RefreshCw, Wifi, WifiOff,
   LogIn, AlertCircle, LogOut,
 } from 'lucide-react';
+import { BatchMenu, cachedSources } from '@/components/BatchMenu';
 import { cn } from '@/lib/utils';
+import blackholeLogo from '@/assets/blackhole.png';
 import type { TestCategory, View } from '@/types';
+import type { SyncSource } from '@/lib/api';
 
 function App() {
   const { userId, email, loading: authLoading, signOut } = useAuth();
@@ -18,10 +21,15 @@ function App() {
   const {
     tests, loading, syncState, isOnline, isSyncing, syncError,
     currentView, selectedTestPwId, pwLoggedIn,
-    analysisProgress,
-    navigateTo, navigateToTest, syncWithPw,
+    analysisProgress, syncProgress, syncReport,
+    navigateTo, navigateToTest, syncWithPw, listBatches,
     continueWithStoredData, regenerateAnalysis,
   } = store;
+
+  // Nothing is ticked when the app opens.
+  const [selected, setSelected] = useState<string[]>([]);
+  const attemptedTests = tests.filter(t => t.is_attempted);
+  const batchTests = attemptedTests.filter(t => selected.some(id => id in (t.batches ?? {})));
 
   const navItems: { view: View; label: string; icon: typeof LayoutDashboard }[] = [
     { view: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -52,7 +60,19 @@ function App() {
     );
   }
 
-  const handleSync = () => syncWithPw();
+  // Sync refreshes the ticked batches only.
+  const handleSync = () => syncWithPw(cachedSources().filter(source => selected.includes(source.id)));
+
+  // Showing a batch is instant; only a batch never loaded before is fetched.
+  const handleSelectBatches = (sources: SyncSource[]) => {
+    const ids = sources.map(source => source.id);
+    setSelected(ids);
+    navigateTo('tests');
+    const loaded = new Set<string>(JSON.parse(localStorage.getItem('illuminatorSynced') || '[]'));
+    tests.forEach(t => Object.keys(t.batches ?? {}).forEach(id => loaded.add(id)));
+    const missing = sources.filter(source => !loaded.has(source.id));
+    if (missing.length > 0) syncWithPw(missing);
+  };
 
   const handleSignOut = async () => {
     try { await signOut(); } catch { /* ignore */ }
@@ -64,10 +84,8 @@ function App() {
       <aside className="w-56 shrink-0 border-r border-slate-800 bg-slate-950/50 flex flex-col h-screen sticky top-0">
         {/* Logo */}
         <div className="flex items-center gap-2.5 px-4 h-14 border-b border-slate-800">
-          <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center">
-            <Brain size={18} className="text-blue-400" />
-          </div>
-          <span className="text-sm font-bold text-slate-100">JEE Analyzer</span>
+          <img src={blackholeLogo} alt="" className="w-8 h-8 rounded-lg object-contain" />
+          <span className="text-sm font-bold text-slate-100">Illuminator</span>
         </div>
 
         {/* Navigation */}
@@ -101,7 +119,7 @@ function App() {
               {isOnline ? 'Online' : 'Offline'}
             </span>
             {isOnline && pwLoggedIn !== false && (
-              <Button size="sm" variant="secondary" onClick={handleSync} disabled={isSyncing}>
+              <Button size="sm" variant="secondary" onClick={handleSync} disabled={isSyncing || selected.length === 0}>
                 {isSyncing ? <Spinner size={12} /> : <RefreshCw size={12} />}
                 Sync
               </Button>
@@ -120,6 +138,30 @@ function App() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
+        <div className="px-4 sm:px-6 pt-4">
+          <BatchMenu load={listBatches} selected={selected} onApply={handleSelectBatches} disabled={isSyncing} />
+        </div>
+
+        {/* Sync progress and summary */}
+        {syncProgress && (
+          <div className="px-4 sm:px-6 pt-3">
+            <div className="flex items-center gap-2 text-xs text-slate-300 bg-blue-500/5 border border-blue-500/20 rounded-lg px-3 py-2">
+              <Spinner size={14} />
+              {syncProgress}
+            </div>
+          </div>
+        )}
+        {!syncProgress && syncReport.length > 0 && (
+          <div className="px-4 sm:px-6 pt-3">
+            <details className="text-xs text-slate-400 bg-slate-800/40 border border-slate-700/50 rounded-lg px-3 py-2">
+              <summary className="cursor-pointer">{syncReport[0]}{syncReport.length > 1 ? ` (${syncReport.length - 1} warning(s))` : ''}</summary>
+              <ul className="mt-2 space-y-1 text-amber-300">
+                {syncReport.slice(1).map(line => <li key={line}>{line}</li>)}
+              </ul>
+            </details>
+          </div>
+        )}
+
         {/* Sync error banner */}
         {syncError && (
           <div className="px-4 sm:px-6 pt-3">
@@ -137,9 +179,7 @@ function App() {
               {syncState.last_successful_sync && (
                 <span>Last sync: {new Date(syncState.last_successful_sync).toLocaleString()}</span>
               )}
-              {syncState.tests_discovered > 0 && (
-                <span>{syncState.tests_discovered} tests discovered</span>
-              )}
+              {attemptedTests.length > 0 && <span>{attemptedTests.length} attempted tests</span>}
               {syncState.status === 'partial' && (
                 <Badge variant="warning">{syncState.tests_failed} tests failed</Badge>
               )}
@@ -154,7 +194,7 @@ function App() {
               <div className="w-16 h-16 rounded-2xl bg-blue-600/10 border border-blue-500/20 flex items-center justify-center mx-auto mb-6">
                 <Brain size={32} className="text-blue-400" />
               </div>
-              <h2 className="text-2xl font-bold text-slate-100 mb-3">Welcome to JEE Test Analyzer</h2>
+              <h2 className="text-2xl font-bold text-slate-100 mb-3">Welcome to Illuminator</h2>
               <p className="text-sm text-slate-400 mb-8">
                 Connect your Physics Wallah account to synchronize your test data, or continue with previously stored data if available.
               </p>
@@ -182,7 +222,7 @@ function App() {
                 <p className="text-xs text-slate-500 mb-2">Steps:</p>
                 <ol className="text-xs text-slate-400 space-y-1 list-decimal list-inside">
                   <li>Log into pw.live in your Chrome browser</li>
-                  <li>Install the JEE Analyzer Chrome extension</li>
+                  <li>Install the Illuminator Chrome extension</li>
                   <li>Click "Sync" in the sidebar — the extension captures your PW session automatically</li>
                 </ol>
               </div>
@@ -207,14 +247,21 @@ function App() {
                 </p>
               </div>
             )}
-            <div className={currentView === 'dashboard' ? '' : 'hidden'}>
-              <Dashboard tests={tests} category={testCategory} onCategoryChange={setTestCategory} onPointClick={navigateToTest} isOnline={isOnline} />
+            {selected.length === 0 && currentView !== 'ai' && (
+              <EmptyState
+                title="Pick a batch"
+                description="Open the Batches menu above and tick one or more batches to see your attempted tests."
+                icon={<ClipboardList size={48} />}
+              />
+            )}
+            <div className={currentView === 'dashboard' && selected.length > 0 ? '' : 'hidden'}>
+              <Dashboard tests={batchTests} category={testCategory} onCategoryChange={setTestCategory} onPointClick={navigateToTest} isOnline={isOnline} />
             </div>
-            <div className={currentView === 'tests' ? '' : 'hidden'}>
-              <TestsView tests={tests} category={testCategory} onCategoryChange={setTestCategory} selectedTestPwId={selectedTestPwId} onBack={() => navigateTo('tests')} onRegenerateAnalysis={regenerateAnalysis} isOnline={isOnline} analysisRunning={analysisProgress !== null} />
+            <div className={currentView === 'tests' && selected.length > 0 ? '' : 'hidden'}>
+              <TestsView tests={batchTests} category={testCategory} onCategoryChange={setTestCategory} selectedTestPwId={selectedTestPwId} onBack={() => navigateTo('tests')} onRegenerateAnalysis={regenerateAnalysis} isOnline={isOnline} analysisRunning={analysisProgress !== null} />
             </div>
             <div className={currentView === 'ai' ? '' : 'hidden'}>
-              <AiView tests={tests} isOnline={isOnline} />
+              <AiView tests={attemptedTests} isOnline={isOnline} onAnalyze={regenerateAnalysis} />
             </div>
           </main>
         )}

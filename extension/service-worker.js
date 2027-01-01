@@ -1,4 +1,4 @@
-// JEE Test Analyzer — Service Worker
+// Illuminator — Service Worker
 // Handles PW session detection and opens the analyzer in its own window
 
 const PW_API_HOST = 'https://api.penpencil.co';
@@ -38,7 +38,7 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: 'open-analyzer-new-window',
-      title: 'Open JEE Test Analyzer in New Window',
+      title: 'Open Illuminator in New Window',
       contexts: ['action'],
     });
   });

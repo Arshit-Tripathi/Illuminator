@@ -27,3 +27,6 @@ dist-ssr
 supabase/.temp/
 GitHub_upload.zip
 
+
+# built by npm run build:extension
+extension/app/

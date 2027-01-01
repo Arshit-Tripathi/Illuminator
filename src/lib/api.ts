@@ -49,29 +49,91 @@ export const PW_CONFIG = {
 // =====================
 
 export async function fetchAllTests(): Promise<Test[]> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const { data, error } = await supabase
-      .from('tests')
-      .select(`
-        *,
-        performance:test_performance(*),
-        subjects:subject_performance(*),
-        ai_analysis:ai_analysis(*)
-      `)
-      .order('test_number', { ascending: true });
+  // The performance raw payload is large and unused here, so it is not selected.
+  const columns = `
+    *,
+    performance:test_performance(id, test_id, score, max_marks, percentage, rank, percentile, correct, wrong, skipped, attempt_percentage, accuracy_percentage, total_time_seconds),
+    subjects:subject_performance(*),
+    ai_analysis:ai_analysis(id, test_id, analysis_version, model_id, source_hash, ai_analysis, generated_at, status, error_message, updated_at)
+  `;
+  const pageSize = 500;
+  const rows: RawTestRow[] = [];
+  for (let from = 0; ; from += pageSize) {
+    for (let attempt = 0; ; attempt++) {
+      const { data, error } = await supabase
+        .from('tests')
+        .select(columns)
+        .order('test_number', { ascending: true })
+        .order('id')
+        .range(from, from + pageSize - 1);
 
-    if (!error) return (data || []).map(normalizeTest);
-
-    const transientFetchFailure = /failed to fetch|networkerror|load failed|quic/i.test(error.message);
-    if (!transientFetchFailure || attempt === 1) {
-      throw new Error(`Failed to load tests: ${error.message}`);
+      if (!error) {
+        rows.push(...((data || []) as unknown as RawTestRow[]));
+        break;
+      }
+      const transientFetchFailure = /failed to fetch|networkerror|load failed|quic/i.test(error.message);
+      if (!transientFetchFailure || attempt === 1) {
+        throw new Error(`Failed to load tests: ${error.message}`);
+      }
+      // Retry once when the browser drops the HTTP/3 response stream.
+      await new Promise(resolve => setTimeout(resolve, 400));
     }
-
-    // Retry once when the browser drops the HTTP/3 response stream.
-    await new Promise(resolve => setTimeout(resolve, 400));
+    if (rows.length < from + pageSize) return numberAttempts(mergeSharedAttempts(rows.map(normalizeTest)));
   }
+}
 
-  throw new Error('Failed to load tests after retry');
+// PW lists one attempt under every batch that shares the test, each with its own
+// test id. Show it once and keep it visible in all of those batches.
+function mergeSharedAttempts(tests: Test[]): Test[] {
+  const seen = new Map<string, Test>();
+  return tests.filter(test => {
+    if (!test.is_attempted || !test.mapping_id) return true;
+    const first = seen.get(test.mapping_id);
+    if (!first) {
+      seen.set(test.mapping_id, test);
+      return true;
+    }
+    first.batches = { ...test.batches, ...first.batches };
+    return false;
+  });
+}
+
+// Test numbers count attempted tests only: 1, 2, 3… in date order.
+function numberAttempts(tests: Test[]): Test[] {
+  const order = tests
+    .filter(test => test.is_attempted)
+    .sort((a, b) => (a.test_date || '').localeCompare(b.test_date || '') || a.id.localeCompare(b.id));
+  const numbers = new Map(order.map((test, index) => [test.id, index + 1]));
+  return tests
+    .map(test => ({ ...test, test_number: numbers.get(test.id) ?? 0 }))
+    .sort((a, b) => a.test_number - b.test_number);
+}
+
+const CURRENT_ANALYSIS_VERSION = 6;
+
+export function needsAnalysis(test: Test): boolean {
+  const analysis = test.ai_analysis;
+  return test.is_attempted && !!test.performance && (
+    !analysis
+    || analysis.analysis_version < CURRENT_ANALYSIS_VERSION
+    || analysis.status === 'pending'
+    || analysis.status === 'stale'
+    || analysis.status === 'failed'
+  );
+}
+
+// The test a question is about, named ("AITS - 2") or numbered ("test 3").
+export function findMentionedTest(message: string, tests: Test[]): Test | undefined {
+  const text = message.toLowerCase();
+  const named = tests
+    .filter(test => {
+      const name = test.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![a-z0-9])${name}(?![a-z0-9])`).test(text);
+    })
+    .sort((a, b) => b.name.length - a.name.length)[0];
+  if (named) return named;
+  const number = Number(text.match(/\btest\s*#?\s*(\d+)/)?.[1]);
+  return tests.find(test => test.is_attempted && test.test_number === number);
 }
 
 export async function fetchTestById(testId: string): Promise<Test | null> {
@@ -162,19 +224,22 @@ export async function updateChatMessages(chatId: string, messages: ChatMessage[]
 // Edge Function Calls
 // =====================
 
-export async function triggerSync(pwAuthToken: string, batchId: string, categoryId: string, categorySectionId: string): Promise<{ status: string; message: string; details?: unknown }> {
+export interface SyncSource { type: 'batch' | 'series'; id: string; name: string }
+export interface SyncSources { sources: SyncSource[]; warnings: string[] }
+export interface DiscoverResult { found: number; added: number; attempted: string[]; needsDetail: string[]; warnings: string[] }
+export interface DetailsResult { done: number; failed: number; warnings: string[] }
+
+// The sync runs as many short requests so no single one hits the function time limit.
+export async function callSync<T>(body: Record<string, unknown>): Promise<T> {
   const response = await fetch(`${EDGE_FUNCTION_BASE}/pw-sync`, {
     method: 'POST',
     headers: await getAuthHeaders(),
-    body: JSON.stringify({ pwAuthToken, batchId, categoryId, categorySectionId }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(160_000),
   });
   const result = await parseJson(response, 'Sync failed');
-  if (!response.ok) throw new Error(String(result.error || 'Sync failed'));
-  return {
-    status: typeof result.status === 'string' ? result.status : 'success',
-    message: typeof result.message === 'string' ? result.message : 'Sync completed',
-    ...(result.details === undefined ? {} : { details: result.details }),
-  };
+  if (!response.ok) throw new Error(String(result.error || `Sync failed (HTTP ${response.status})`));
+  return result as unknown as T;
 }
 
 export async function triggerAnalysis(testId: string, force = false): Promise<{ status: string; message: string }> {
@@ -204,8 +269,8 @@ export async function sendChatMessage(
     body: JSON.stringify({ message, testId, history: history.slice(-12).map(item => ({ ...item, content: item.content.slice(-1800) })) }),
     signal,
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Chat failed');
+  const result = await parseJson(response, 'Chat failed');
+  if (!response.ok) throw new Error(String(result.error || 'Chat failed'));
   return result.response as string;
 }
 
@@ -264,6 +329,9 @@ function normalizeTest(row: RawTestRow): Test {
     latest_attempt_timestamp: row.latest_attempt_timestamp,
     source_hash: row.source_hash,
     raw_data: row.raw_data,
+    batch_name: String(row.raw_data?._batchName || ''),
+    batches: (row.raw_data?._batches as Record<string, string> | undefined)
+      ?? { [row.batch_id]: String(row.raw_data?._batchName || row.batch_id) },
     created_at: row.created_at,
     updated_at: row.updated_at,
     performance: perf,

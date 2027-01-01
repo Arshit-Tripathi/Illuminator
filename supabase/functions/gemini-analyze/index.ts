@@ -1,4 +1,4 @@
-// JEE Test Analyzer — Gemini Analyze Edge Function (multi-user, v2)
+// Illuminator — AI Analyze Edge Function (multi-user, v2)
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
 
 const corsHeaders = {
@@ -7,15 +7,20 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Client-Info, Apikey',
 };
 
-const GEMINI_MODEL = 'gemini-3.7-flash';
+// Newest stable Flash first; Flash-Lite has its own quota and covers outages or
+// retired model names. Override with the GEMINI_MODEL secret without editing code.
+const GEMINI_MODELS = [...new Set([Deno.env.get('GEMINI_MODEL') || 'gemini-3.8-flash', 'gemini-3.5-flash-lite'])];
+// Value stored in ai_analysis.model_id; not the model that answered.
+const ANALYSIS_KEY = 'illuminator';
 // GPT OSS 20B is currently listed as a production chat model by Groq.
 const GROQ_MODEL = 'openai/gpt-oss-20b';
 const OPENROUTER_MODEL = 'openrouter/free';
 const ANALYSIS_VERSION = 6;
 // Keep all three sequential provider attempts comfortably inside the Edge
 // Function execution window so the row is less likely to be stranded as "analyzing".
+const GEMINI_TIMEOUT_MS = 45_000;
 const PROVIDER_TIMEOUT_MS = 25_000;
-const OPENROUTER_TIMEOUT_MS = 60_000;
+const OPENROUTER_TIMEOUT_MS = 50_000;
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -27,20 +32,12 @@ const supabase = createClient(supabaseUrl, supabaseServiceKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-// Extract user ID from the JWT in the Authorization header
-function getUserIdFromRequest(req: Request): string | null {
-  const authHeader = req.headers.get('Authorization');
-  if (!authHeader) return null;
-  const token = authHeader.replace('Bearer ', '');
-  if (!token || token === supabaseServiceKey) return null;
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(atob(parts[1]));
-    return payload.sub || null;
-  } catch {
-    return null;
-  }
+// Verify the token's signature with Supabase Auth; never trust a decoded payload.
+async function getUserIdFromRequest(req: Request): Promise<string | null> {
+  const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+  if (!token) return null;
+  const { data, error } = await supabase.auth.getUser(token);
+  return error ? null : data.user?.id ?? null;
 }
 
 interface SubjectPerf {
@@ -338,10 +335,10 @@ async function summarizeProviderError(provider: string, response: Response): Pro
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = JSON.parse(raw);
-    const errorObject = parsed.error && typeof parsed.error === 'object'
+    const errorObject = parsed?.error && typeof parsed.error === 'object'
       ? parsed.error as Record<string, unknown>
       : null;
-    const candidate = errorObject?.message ?? parsed.message;
+    const candidate = errorObject?.message ?? parsed?.message;
     message = typeof candidate === 'string' ? candidate : raw;
     if (typeof errorObject?.failed_generation === 'string') {
       message += ` Failed generation: ${errorObject.failed_generation.slice(0, 180)}`;
@@ -349,7 +346,7 @@ async function summarizeProviderError(provider: string, response: Response): Pro
   } catch {
     // Keep a short plain-text provider error when it is not JSON.
   }
-  if (provider === 'Gemini' && response.status === 429) {
+  if (provider === 'Gemini' && response.status === 429 && response.url.includes(GEMINI_MODELS[GEMINI_MODELS.length - 1])) {
     const retryMatch = raw.match(/"retryDelay"\s*:\s*"([\d.]+)(s|m|h)"/i)
       || String(message).match(/retry in ([\d.]+)(s|m|h)/i);
     const value = retryMatch ? Number(retryMatch[1]) : 3600;
@@ -384,25 +381,41 @@ function extractCompatibleText(provider: string, result: Record<string, unknown>
   throw new Error(`${provider} returned no text${finish}${providerMessage}`);
 }
 
+// Thinking models can return several parts; join every non-thought text part.
+function geminiText(result: Record<string, any>): string {
+  const candidate = result.candidates?.[0];
+  const text = (candidate?.content?.parts ?? [])
+    .filter((part: Record<string, unknown>) => !part.thought && typeof part.text === 'string')
+    .map((part: Record<string, unknown>) => part.text)
+    .join('');
+  if (candidate?.finishReason === 'MAX_TOKENS') throw new Error('Gemini response was cut off at its output-token limit');
+  if (!text.trim()) throw new Error(`Gemini returned no text (${candidate?.finishReason || result.promptFeedback?.blockReason || 'empty response'})`);
+  return text;
+}
+
 async function generateWithGemini(prompt: string): Promise<string> {
   if (!geminiApiKey) throw new Error('GEMINI_API_KEY is not configured');
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${geminiApiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.4, topP: 0.9, maxOutputTokens: 4096 },
-      }),
-    },
-  );
-  if (!response.ok) throw new Error(await summarizeProviderError('Gemini', response));
-  const result = await response.json();
-  const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (typeof text !== 'string' || !text.trim()) throw new Error('Gemini returned an empty response');
-  return text;
+  let failure = '';
+  for (const model of GEMINI_MODELS) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey },
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          // Thinking tokens count against this limit.
+          generationConfig: { maxOutputTokens: 8192, responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'low' } },
+        }),
+      },
+    );
+    if (response.ok) return geminiText(await response.json());
+    failure = await summarizeProviderError('Gemini', response);
+    // A retired, rate-limited or overloaded model: try the next one.
+    if (![404, 429, 500, 503].includes(response.status)) break;
+  }
+  throw new Error(failure);
 }
 
 async function generateWithGroq(prompt: string): Promise<string> {
@@ -411,7 +424,10 @@ async function generateWithGroq(prompt: string): Promise<string> {
     model: GROQ_MODEL,
     messages: [{ role: 'user', content: prompt }],
     temperature: 0.4,
-    max_tokens: 1200,
+    // Reasoning tokens count too, and prompt + limit must fit the free-tier TPM.
+    max_completion_tokens: 2500,
+    reasoning_effort: 'low',
+    response_format: { type: 'json_object' },
   });
   for (let attempt = 0; attempt < 2; attempt++) {
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -480,7 +496,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const userId = getUserIdFromRequest(req);
+    const userId = await getUserIdFromRequest(req);
     if (!userId) {
       return new Response(
         JSON.stringify({ error: 'Authentication required' }),
@@ -516,7 +532,6 @@ Deno.serve(async (req: Request) => {
       .select('*')
       .eq('test_id', testId)
       .eq('analysis_version', ANALYSIS_VERSION)
-      .eq('model_id', GEMINI_MODEL)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -546,7 +561,7 @@ Deno.serve(async (req: Request) => {
       const { data: inserted, error: insertError } = await supabase.from('ai_analysis').insert({
         test_id: testId,
         analysis_version: ANALYSIS_VERSION,
-        model_id: GEMINI_MODEL,
+        model_id: ANALYSIS_KEY,
         source_hash: test.source_hash,
         status: 'analyzing',
       }).select('id').single();
@@ -665,7 +680,6 @@ Deno.serve(async (req: Request) => {
     const analysisData = {
       test_id: testId,
       analysis_version: ANALYSIS_VERSION,
-      model_id: GEMINI_MODEL,
       source_hash: test.source_hash,
       deterministic_analysis: deterministic,
       ai_analysis: aiContent,
@@ -674,17 +688,14 @@ Deno.serve(async (req: Request) => {
       error_message: null,
     };
 
-    if (existing) {
-      await supabase.from('ai_analysis').update({
-        ...analysisData,
-        updated_at: new Date().toISOString(),
-      }).eq('id', existing.id);
-    } else {
-      await supabase.from('ai_analysis').insert(analysisData);
-    }
+    // The row was created (or reused) as "analyzing" above; update that same row.
+    const { error: saveError } = await supabase.from('ai_analysis')
+      .update({ ...analysisData, updated_at: new Date().toISOString() })
+      .eq('id', analysisRowId);
+    if (saveError) throw new Error(`Could not save the analysis: ${saveError.message}`);
 
     return new Response(
-      JSON.stringify({ status: 'completed', provider, message: `AI analysis generated successfully using ${provider}` }),
+      JSON.stringify({ status: 'completed', provider, fallbackReasons: providerErrors, message: `AI analysis generated successfully using ${provider}` }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
 

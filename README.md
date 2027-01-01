@@ -1,4 +1,4 @@
-# JEE Test Analyzer
+# Illuminator
 
 Chrome extension for viewing JEE test results and AI-assisted analysis.
 
@@ -15,7 +15,9 @@ Built with React, TypeScript, Vite, Tailwind CSS and Supabase.
 
 ## How each person uses it
 
-Each user logs into Physics Wallah in Chrome. The extension checks PW page resource URLs for the batch and category IDs used by the current page, then asks the user to confirm the detected batch before syncing. If PW does not expose those IDs on the current page, the user can enter them manually. The app remembers the chosen IDs locally in that browser. PW session tokens are used only for the sync request and are not saved in the app database.
+Log into Physics Wallah in Chrome, open Illuminator and press **Sync**. It finds the batches and test series on your account, lists every test in each one, and downloads the result and questions of every test you attempted. There are no batch or category IDs to type. Use the batch menu and the "Attempted only" switch to narrow the list. PW session tokens are used only for sync requests and are not saved in the app database.
+
+The first sync of a large account takes a few minutes; later syncs only download new attempts. AI analysis runs automatically for your 5 newest attempted tests; open any other test to analyse it.
 
 ## Shared AI service
 

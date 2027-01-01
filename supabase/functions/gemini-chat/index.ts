@@ -1,4 +1,4 @@
-// JEE Test Analyzer — Gemini Chat Edge Function (multi-user, v2)
+// Illuminator — AI Chat Edge Function (multi-user, v2)
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
 
 const corsHeaders = {
@@ -7,10 +7,13 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Client-Info, Apikey',
 };
 
-const GEMINI_MODEL = 'gemini-3.7-flash';
-const GROQ_MODEL = 'qwen/qwen3.8-27b';
+// Chat needs quick replies: Flash-Lite first, the larger Flash as backup.
+// Override the first choice with the GEMINI_CHAT_MODEL secret.
+const GEMINI_MODELS = [...new Set([Deno.env.get('GEMINI_CHAT_MODEL') || 'gemini-3.5-flash-lite', 'gemini-3.8-flash'])];
+const GROQ_MODEL = 'openai/gpt-oss-20b';
+const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
 const OPENROUTER_MODEL = 'openrouter/free';
-const CHAT_PROVIDER_TIMEOUT_MS = 45_000;
+const CHAT_PROVIDER_TIMEOUT_MS = 35_000;
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -21,20 +24,24 @@ const supabase = createClient(supabaseUrl, supabaseServiceKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-// Extract user ID from the JWT in the Authorization header
-function getUserIdFromRequest(req: Request): string | null {
-  const authHeader = req.headers.get('Authorization');
-  if (!authHeader) return null;
-  const token = authHeader.replace('Bearer ', '');
-  if (!token || token === supabaseServiceKey) return null;
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = JSON.parse(atob(parts[1]));
-    return payload.sub || null;
-  } catch {
-    return null;
-  }
+// Verify the token's signature with Supabase Auth; never trust a decoded payload.
+async function getUserIdFromRequest(req: Request): Promise<string | null> {
+  const token = req.headers.get('Authorization')?.replace('Bearer ', '');
+  if (!token) return null;
+  const { data, error } = await supabase.auth.getUser(token);
+  return error ? null : data.user?.id ?? null;
+}
+
+// Thinking models can return several parts; join every non-thought text part.
+function geminiText(result: Record<string, any>): string {
+  const candidate = result.candidates?.[0];
+  const text = (candidate?.content?.parts ?? [])
+    .filter((part: Record<string, unknown>) => !part.thought && typeof part.text === 'string')
+    .map((part: Record<string, unknown>) => part.text)
+    .join('');
+  if (candidate?.finishReason === 'MAX_TOKENS') throw new Error('Gemini response was cut off at its output-token limit');
+  if (!text.trim()) throw new Error(`Gemini returned no text (${candidate?.finishReason || result.promptFeedback?.blockReason || 'empty response'})`);
+  return text;
 }
 
 interface ChatMessage {
@@ -73,7 +80,10 @@ async function generateWithCompatibleProvider(
       model,
       messages,
       temperature: 0.4,
-      ...(providerName === 'Groq' ? { max_completion_tokens: 4096 } : { max_tokens: 4096 }),
+      ...(providerName === 'Groq'
+        // Prompt + limit must fit Groq's free-tier tokens-per-minute budget.
+        ? { max_completion_tokens: 2000, ...(model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low' } : {}) }
+        : { max_tokens: 4096 }),
     }),
   });
   if (!response.ok) {
@@ -98,13 +108,14 @@ async function generateWithCompatibleProvider(
         ? (part as Record<string, unknown>).text as string
         : '').join('\n')
       : '';
-  if (!text.trim()) {
+  const answer = text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+  if (!answer) {
     const finish = typeof choice.finish_reason === 'string' ? ` (finish reason: ${choice.finish_reason})` : '';
     const providerError = result.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : null;
     const detail = typeof providerError?.message === 'string' ? `: ${providerError.message.slice(0, 220)}` : '';
     throw new Error(`${providerName} returned no text${finish}${detail}`);
   }
-  return text;
+  return answer;
 }
 
 const SYSTEM_INSTRUCTION = `You are a JEE test performance analyst AI assistant. You help students understand their test performance data from Physics Wallah (PW) tests.
@@ -385,7 +396,7 @@ function buildCompatibleMessages(
   return [
     { role: 'system', content: SYSTEM_INSTRUCTION },
     ...contents.map(item => {
-      const parts: CompatibleContentPart[] = item.parts.flatMap(part => {
+      const parts: CompatibleContentPart[] = item.parts.flatMap((part): CompatibleContentPart[] => {
         if (part.text) return [{ type: 'text' as const, text: part.text }];
         if (includeImages && part.inlineData) {
           return [{
@@ -479,7 +490,7 @@ function buildGlobalContext(
   userMessage: string,
 ): string {
   let context = `=== GLOBAL TEST PERFORMANCE CONTEXT ===\n`;
-  context += `Total tests in dataset: ${tests.length}\n\n`;
+  context += `Attempted tests in dataset: ${tests.length}\n\n`;
 
   // Build a map of test_id to performance
   const perfMap = new Map<string, Record<string, unknown>>();
@@ -655,6 +666,61 @@ function buildGlobalContext(
   return context;
 }
 
+// Read all rows for many tests: short id lists keep URLs valid, and paging
+// avoids silently stopping at PostgREST's 1000-row limit.
+async function selectForTests(table: string, columns: string, testIds: string[], completedOnly = false): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < testIds.length; i += 100) {
+    for (let from = 0; ; from += 1000) {
+      let query = supabase.from(table).select(columns).in('test_id', testIds.slice(i, i + 100));
+      if (completedOnly) query = query.eq('status', 'completed').order('created_at', { ascending: false });
+      const { data, error } = await query.order('id').range(from, from + 999);
+      if (error) {
+        console.error(`Could not load ${table}:`, error.message);
+        break;
+      }
+      rows.push(...((data || []) as unknown as Record<string, unknown>[]));
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return rows;
+}
+
+// The app numbers attempted tests 1, 2, 3… by date, counting an attempt listed
+// under several batches once. Chat must use the same numbers.
+async function loadAttempts(userId: string): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from('tests')
+      .select('id, test_number, name, test_date, max_marks, is_attempted, mapping_id')
+      .eq('user_id', userId)
+      .eq('is_attempted', true)
+      .order('test_number', { ascending: true })
+      .order('id')
+      .range(from, from + 999);
+    if (error) throw new Error(`Could not load your tests: ${error.message}`);
+    rows.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  const seen = new Set<unknown>();
+  return rows
+    .filter(row => !row.mapping_id || (!seen.has(row.mapping_id) && !!seen.add(row.mapping_id)))
+    .sort((a, b) => String(a.test_date || '').localeCompare(String(b.test_date || '')) || String(a.id).localeCompare(String(b.id)))
+    .map((row, index) => ({ ...row, test_number: index + 1 }));
+}
+
+// "AITS - 2" or "Practice Test 03" is a name, not test number 2 or 3.
+function nameToNumber(message: string, tests: Record<string, unknown>[]): string {
+  const byLength = [...tests].sort((a, b) => String(b.name).length - String(a.name).length);
+  for (const test of byLength) {
+    const name = String(test.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`(?<![a-z0-9])${name}(?![a-z0-9])`, 'i');
+    if (pattern.test(message)) return message.replace(pattern, `test #${test.test_number}`);
+  }
+  return message;
+}
+
 function parseJsonResponse(text: string): Record<string, unknown> | null {
   try {
     let cleaned = text.trim();
@@ -688,7 +754,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const userId = getUserIdFromRequest(req);
+    const userId = await getUserIdFromRequest(req);
     if (!userId) {
       return new Response(
         JSON.stringify({ error: 'Authentication required' }),
@@ -715,6 +781,11 @@ Deno.serve(async (req: Request) => {
         .eq('id', testId)
         .eq('user_id', userId)
         .maybeSingle();
+
+      if (test) {
+        const attempts = await loadAttempts(userId);
+        test.test_number = attempts.find(row => row.id === testId || (test.mapping_id && row.mapping_id === test.mapping_id))?.test_number ?? 0;
+      }
 
       if (!test) {
         return new Response(
@@ -778,14 +849,11 @@ Deno.serve(async (req: Request) => {
       context = buildTestSpecificContext(test, perf, subjects || [], aiAnalysis, questions);
       if (needsQuestionData && questions.length === 0) context += `\n${formatQuestionContext(questions)}`;
     } else {
-      // Global context
-      const { data: tests } = await supabase
-        .from('tests')
-        .select('*')
-        .eq('user_id', userId)
-        .order('test_number', { ascending: true });
+      // Only attempted tests carry results, and only they belong in the comparison.
+      const tests = await loadAttempts(userId) as any[];
+      const question = nameToNumber(message, tests);
 
-      if (!tests || tests.length === 0) {
+      if (tests.length === 0) {
         return new Response(
           JSON.stringify({ response: 'No test data is available yet. Please synchronize with PW first to load your test data.' }),
           { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
@@ -793,47 +861,20 @@ Deno.serve(async (req: Request) => {
       }
 
       const testIds = tests.map(t => t.id);
+      const perfs = await selectForTests('test_performance', 'test_id, score, max_marks, percentage, rank, percentile, correct, wrong, skipped, accuracy_percentage, total_time_seconds', testIds);
+      const subjects = await selectForTests('subject_performance', 'test_id, subject, score, accuracy, raw_data', testIds);
+      const aiAnalyses = await selectForTests('ai_analysis', 'test_id, status, ai_analysis, deterministic_analysis', testIds, true);
 
-      const { data: perfs } = await supabase
-        .from('test_performance')
-        .select('*')
-        .in('test_id', testIds);
-
-      const { data: subjects } = await supabase
-        .from('subject_performance')
-        .select('*')
-        .in('test_id', testIds);
-
-      const { data: aiAnalyses } = await supabase
-        .from('ai_analysis')
-        .select('*')
-        .in('test_id', testIds)
-        .eq('status', 'completed')
-        .order('created_at', { ascending: false });
-
-      context = buildGlobalContext(tests, perfs || [], subjects || [], aiAnalyses || [], message);
+      context = buildGlobalContext(tests, perfs, subjects, aiAnalyses, question);
 
       // If the user's question seems to need question-level data, load it for the relevant test
-      const testMatch = message.match(/test\s*#?\s*(\d+)/i);
+      const testMatch = question.match(/test\s*#?\s*(\d+)/i);
       const needsQuestionData = /question|\bq\s*#?\s*\d+|wrong|incorrect|mistake|chapter|topic|difficulty|solve|answer/i.test(message);
       const asksCrossTestTopics = !testMatch
         && /topic|subtopic|chapter/i.test(message)
         && /wrong|incorrect|mistake|repeat|weak|strong|best|worst/i.test(message);
       if (asksCrossTestTopics) {
-        const allTopicRows: Record<string, unknown>[] = [];
-        for (let from = 0; from < 10_000; from += 1_000) {
-          const { data: rows, error: topicError } = await supabase
-            .from('questions')
-            .select('test_id,subject,chapter,topic,subtopic,status')
-            .in('test_id', testIds)
-            .range(from, from + 999);
-          if (topicError) {
-            console.error('Could not load cross-test topic rows:', topicError.message);
-            break;
-          }
-          allTopicRows.push(...(rows || []));
-          if (!rows || rows.length < 1_000) break;
-        }
+        const allTopicRows = await selectForTests('questions', 'test_id,subject,chapter,topic,subtopic,status', testIds);
         context += buildCrossTestTopicContext(allTopicRows, tests);
       }
       if (testMatch && needsQuestionData) {
@@ -888,42 +929,46 @@ Deno.serve(async (req: Request) => {
 
     let responseText = '';
     let geminiFailure = '';
-    if (geminiApiKey) {
+    for (const model of geminiApiKey ? GEMINI_MODELS : []) {
       try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${geminiApiKey}`;
-        const geminiResponse = await fetch(geminiUrl, {
+        const geminiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey },
           signal: AbortSignal.any([req.signal, AbortSignal.timeout(CHAT_PROVIDER_TIMEOUT_MS)]),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
             contents,
-            generationConfig: { temperature: 0.4, topP: 0.9, maxOutputTokens: 4096 },
+            // Deep thinking made chat replies exceed the timeout.
+            generationConfig: { maxOutputTokens: 8192, thinkingConfig: { thinkingLevel: 'low' } },
           }),
         });
 
         if (!geminiResponse.ok) {
-          geminiFailure = `Gemini API error ${geminiResponse.status}: ${await geminiResponse.text()}`;
-          throw new Error(geminiFailure);
+          geminiFailure = `Gemini API error ${geminiResponse.status}: ${(await geminiResponse.text()).replace(/\s+/g, ' ').slice(0, 200)}`;
+          console.warn(`Gemini chat failed with ${model}:`, geminiFailure);
+          if ([404, 429, 500, 503].includes(geminiResponse.status)) continue;
+          break;
         }
 
-        const geminiResult = await geminiResponse.json();
-        responseText = geminiResult.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        if (!responseText.trim()) throw new Error('Gemini returned an empty response');
-        console.info('Chat response generated with Gemini');
+        responseText = geminiText(await geminiResponse.json());
+        geminiFailure = '';
+        break;
       } catch (error) {
         if (req.signal.aborted) throw error;
-        geminiFailure ||= error instanceof Error ? error.message : String(error);
-        console.warn('Gemini chat failed; trying Groq fallback:', geminiFailure);
+        geminiFailure = error instanceof Error ? error.message : String(error);
+        console.warn(`Gemini chat failed with ${model}:`, geminiFailure);
+        break;
       }
     }
 
     const providerErrors = geminiFailure ? [geminiFailure] : [];
-    if (!responseText && groqApiKey) {
+    const hasImages = contents.some(item => item.parts.some(part => part.inlineData));
+    const groqModels = hasImages ? [GROQ_VISION_MODEL, GROQ_MODEL] : [GROQ_MODEL, GROQ_VISION_MODEL];
+    for (const model of groqApiKey ? groqModels : []) {
+      if (responseText) break;
       try {
-        const compatibleMessages = buildCompatibleMessages(contents, true);
-        responseText = await generateWithCompatibleProvider('Groq', groqApiKey, GROQ_MODEL, compatibleMessages, req.signal);
-        console.info('Chat response generated with Groq fallback');
+        const compatibleMessages = buildCompatibleMessages(contents, model === GROQ_VISION_MODEL);
+        responseText = await generateWithCompatibleProvider('Groq', groqApiKey, model, compatibleMessages, req.signal);
       } catch (error) {
         if (req.signal.aborted) throw error;
         const message = error instanceof Error ? error.message : String(error);
@@ -949,7 +994,7 @@ Deno.serve(async (req: Request) => {
 
     const mediaLinks = buildQuestionMediaLinks(questionRowsForImages, message);
     return new Response(
-      JSON.stringify({ response: `${responseText.trim()}${mediaLinks}` }),
+      JSON.stringify({ response: `${responseText.trim()}${mediaLinks}`, fallbackReasons: providerErrors }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
 

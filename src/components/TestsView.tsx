@@ -1,7 +1,7 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
 import type { Test, Subject, ChatMessage, AiAnalysisContent, TestCategory } from '@/types';
 import { formatDate, formatNumber } from '@/types';
-import { formatDuration, calculateMarksPerHour, getScopedMetric, filterTestsByCategory } from '@/lib/api';
+import { formatDuration, calculateMarksPerHour, getScopedMetric, filterTestsByCategory, needsAnalysis } from '@/lib/api';
 import { Card, Button, Badge, Spinner, EmptyState, ExamCategorySelector } from '@/components/exports';
 import { sendChatMessage, saveChat, createChat, updateChatMessages } from '@/lib/api';
 import { ChatMessageContent } from '@/components/ChatMessageContent';
@@ -16,7 +16,7 @@ interface TestsViewProps {
   onCategoryChange: (category: TestCategory) => void;
   selectedTestPwId: string | null;
   onBack: () => void;
-  onRegenerateAnalysis: (testId: string) => Promise<void>;
+  onRegenerateAnalysis: (testId: string, force?: boolean) => Promise<void>;
   isOnline: boolean;
   analysisRunning?: boolean;
 }
@@ -54,6 +54,7 @@ export function TestsView({ tests, category, onCategoryChange, selectedTestPwId,
   if (openTest) {
     return (
       <TestDetailView
+        key={openTest.id}
         test={openTest}
         onBack={handleBack}
         onRegenerateAnalysis={onRegenerateAnalysis}
@@ -129,7 +130,6 @@ function TestHistoryTable({
                   >
                     <td className="px-3 py-2.5 text-slate-300 font-medium whitespace-nowrap">
                       {test.test_number}
-                      {!attempted && <span className="ml-1 text-xs text-slate-600">(unattempted)</span>}
                     </td>
                     <td className="px-3 py-2.5 text-slate-200 max-w-[200px] truncate" title={test.name}>
                       {test.name}
@@ -173,7 +173,7 @@ function TestDetailView({
 }: {
   test: Test;
   onBack: () => void;
-  onRegenerateAnalysis: (testId: string) => Promise<void>;
+  onRegenerateAnalysis: (testId: string, force?: boolean) => Promise<void>;
   isOnline: boolean;
   analysisRunning: boolean;
 }) {
@@ -218,6 +218,10 @@ function TestDetailView({
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
+  // Opening a test is what starts its AI analysis.
+  useEffect(() => {
+    if (isOnline && needsAnalysis(test)) onRegenerateAnalysis(test.id, false).catch(() => { /* shown on the card */ });
+  }, [test.id]);
   useEffect(() => {
     if (aiAnalysis?.status !== 'analyzing') return;
     const timer = window.setInterval(() => setAnalysisClock(Date.now()), 15_000);

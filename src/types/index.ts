@@ -8,7 +8,7 @@ export type TestCategory = 'mains' | 'advanced' | 'all';
 export type GraphMetric = 'Score' | 'Rank' | 'Percentile' | 'Correct' | 'Wrong' | 'Skipped' | 'Time Taken';
 export type DifficultyCode = 1 | 2 | 3;
 export type Difficulty = 'Easy' | 'Medium' | 'Hard';
-export type AnalysisStatus = 'pending' | 'analyzing' | 'completed' | 'failed';
+export type AnalysisStatus = 'pending' | 'analyzing' | 'completed' | 'failed' | 'stale';
 export type View = 'dashboard' | 'tests' | 'ai';
 export type SyncStatus = 'idle' | 'syncing' | 'success' | 'partial' | 'failed';
 
@@ -16,6 +16,8 @@ export interface Test {
   id: string;
   pw_test_id: string;
   batch_id: string;
+  batch_name?: string;
+  batches?: Record<string, string>;
   mapping_id: string | null;
   test_number: number;
   name: string;

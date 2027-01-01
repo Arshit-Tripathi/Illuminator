@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import type { Test, ChatMessage } from '@/types';
 import { Card, Button, Spinner, Badge } from '@/components/exports';
-import { sendChatMessage, fetchSavedChats, saveChat, createChat, deleteChat } from '@/lib/api';
+import { findMentionedTest, needsAnalysis, sendChatMessage, fetchSavedChats, saveChat, createChat, deleteChat } from '@/lib/api';
 import { deleteCachedChat, getCachedChats } from '@/lib/offline-cache';
 import { ChatMessageContent } from '@/components/ChatMessageContent';
 import { Brain, Send, Save, MessageSquare, Sparkles, Trash2, Square, ArrowDown, ArrowUp, Pencil } from 'lucide-react';
@@ -9,9 +9,10 @@ import { Brain, Send, Save, MessageSquare, Sparkles, Trash2, Square, ArrowDown, 
 interface AiViewProps {
   tests: Test[];
   isOnline: boolean;
+  onAnalyze: (testId: string, force?: boolean) => Promise<void>;
 }
 
-export function AiView({ tests, isOnline }: AiViewProps) {
+export function AiView({ tests, isOnline, onAnalyze }: AiViewProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null);
@@ -80,6 +81,10 @@ export function AiView({ tests, isOnline }: AiViewProps) {
     setEditingMessageIndex(null);
     setLoading(true);
     setError(null);
+
+    // Asking about a particular test starts its analysis, alongside the answer.
+    const mentioned = findMentionedTest(text, tests);
+    if (mentioned && needsAnalysis(mentioned)) onAnalyze(mentioned.id, false).catch(() => { /* shown on the test page */ });
 
     try {
       const controller = new AbortController();

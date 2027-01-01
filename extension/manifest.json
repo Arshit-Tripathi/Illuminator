@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "JEE Test Analyzer",
-  "version": "2.8.0",
+  "name": "Illuminator",
+  "version": "3.1.0",
   "description": "Analyze your JEE test performance from Physics Wallah with AI-powered insights.",
   "permissions": [
     "cookies",
@@ -18,7 +18,7 @@
     "https://*.supabase.co/*"
   ],
   "action": {
-    "default_title": "Open JEE Test Analyzer side panel",
+    "default_title": "Open Illuminator side panel",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
